@@ -1,0 +1,17 @@
+[project]
+name = "modoforge-runtime-protocol"
+version = "0.1.0"
+description = "Declarations shared by ModoForge runtimes and the callers that drive them"
+requires-python = ">=3.8"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/modoforge_runtime_protocol"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
