@@ -16,16 +16,8 @@ branches, run `git submodule update --init` to restore its recorded revision.
 Develop shared changes on a branch inside the submodule and open a pull request
 against `modoforge/runtime-common`. Several consumers can test the same candidate.
 After it merges, fetch and check out the final upstream commit inside the submodule.
-From the consumer repository root, run:
-
-```sh
-python runtime-common/scripts/sync_packages.py .
-python runtime-common/scripts/sync_packages.py . --check
-```
-
-Commit the submodule pointer, generated packages, installer copies and consumer
-adaptations together. Each consumer upgrades or reverts this change independently.
-Standalone runtime wheels include the shared packages declared by each runtime.
+Commit the submodule pointer and consumer adaptations together. The repository
+uses the pinned common source directly for local and image installations.
 
 ## Shell installer engine
 
@@ -38,7 +30,7 @@ ordering. Runtime-specific dependency resolution remains in explicit hooks.
 The engine has API version `MODOFORGE_RUNTIME_INSTALLER_API_VERSION=1` and is not
 a standalone installer. A runtime entrypoint declares its identity, profiles,
 Python policy, launchers, and required `runtime_install_dependencies` hook before
-sourcing its local vendored `scripts/install-common.sh` and calling
+sourcing `runtime-common/scripts/install.sh` and calling
 `installer_main "$@"`.
 
 Supported lifecycle hooks are:
@@ -104,10 +96,11 @@ RUNTIME_LAUNCHERS=(generate generate doctor doctor models-list "models list")
 
 runtime_install_dependencies() {
     installer_venv_pip install --upgrade pip wheel
-    installer_venv_pip install "${PACKAGE_ROOT}"
+    installer_venv_pip install "${RUNTIME_COMMON_ROOT}" "${PACKAGE_ROOT}"
 }
 
-source "$(dirname "$0")/install-common.sh"
+RUNTIME_COMMON_ROOT="$(cd "$(dirname "$0")/../../../runtime-common" && pwd)"
+source "${RUNTIME_COMMON_ROOT}/scripts/install.sh"
 installer_main "$@"
 ```
 
