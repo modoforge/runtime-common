@@ -86,10 +86,22 @@ class RuntimeCLI:
     def register_doctor(
         self,
         checks: Sequence[DoctorCheck],
+        *,
+        environment_checks: Sequence[DoctorCheck] | None = None,
     ) -> None:
+        def add_arguments(parser: argparse.ArgumentParser) -> None:
+            parser.add_argument(
+                "--environment-only", action="store_true",
+                help="check installed runtime dependencies without requiring downloaded models",
+            )
+
+        def run(args: argparse.Namespace) -> int:
+            if args.environment_only and environment_checks is not None:
+                return self._run_doctor(args, environment_checks)
+            return self._run_doctor(args, checks)
+
         self.register_command(
-            "doctor", add_arguments=lambda _parser: None,
-            run=lambda args: self._run_doctor(args, checks),
+            "doctor", add_arguments=add_arguments, run=run,
             help="health-check the runtime",
         )
 

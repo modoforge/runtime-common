@@ -1,0 +1,55 @@
+name: Build runtime image
+description: Load the selected image into Docker for smoke tests or publication
+inputs:
+  runtime:
+    description: Runtime directory name
+    required: true
+  profile:
+    description: Declared image profile
+    required: true
+  cuda-tag:
+    description: Optional CUDA variant
+    required: false
+  platform:
+    description: Optional Linux platform
+    required: false
+  publish:
+    description: Build the full set of platforms needed for release
+    default: 'false'
+outputs:
+  image-info:
+    description: JSON file listing the runtime, platforms and local tags
+    value: ${{ steps.build.outputs.image-info }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: ./runtime-common/.github/actions/check-runtime-images
+    - uses: docker/setup-docker-action@v5
+      if: inputs.publish == 'true'
+      with:
+        daemon-config: '{"features":{"containerd-snapshotter":true}}'
+    - uses: docker/setup-qemu-action@v3
+    - uses: docker/setup-buildx-action@v3
+    - id: build
+      shell: bash
+      env:
+        RUNTIME: ${{ inputs.runtime }}
+        PROFILE: ${{ inputs.profile }}
+        CUDA_TAG: ${{ inputs.cuda-tag }}
+        TARGET_PLATFORM: ${{ inputs.platform }}
+        PUBLISH: ${{ inputs.publish }}
+      run: |
+        info=$(mktemp "$RUNNER_TEMP/image-info.XXXXXX")
+        args=(--repo . --runtime "$RUNTIME" --profile "$PROFILE" --image-info "$info")
+        if [[ -n "$CUDA_TAG" ]]; then args+=(--cuda-tag "$CUDA_TAG"); fi
+        if [[ -n "$TARGET_PLATFORM" ]]; then args+=(--platform "$TARGET_PLATFORM"); fi
+        if [[ "$PUBLISH" == true ]]; then
+          args+=(--load-for-publish --repository local --include-base-tag)
+        else
+          args+=(--tag local/runtime-smoke)
+        fi
+        python runtime-common/scripts/build_runtime_image.py "${args[@]}"
+        echo "image-info=$info" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,21 @@
+name: Check runtime image declarations
+description: Validate the consumer checkout against one snapshot of the base image matrices
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: modoforge/runtime-base-images
+        ref: main
+        path: .runtime-base-images
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          /pytorch-matrix.json
+          /ffmpeg-pytorch-matrix.json
+          /vllm-matrix.json
+          /cuda-toolkit-matrix.json
+    - shell: bash
+      run: |
+        git -C .runtime-base-images log -1 --format='runtime-base-images %H'
+        python runtime-common/scripts/runtime_config.py check . --base-images-dir .runtime-base-images

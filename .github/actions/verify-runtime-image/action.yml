@@ -1,0 +1,13 @@
+name: Verify runtime image
+description: Check the version and provider health on each locally built platform
+inputs:
+  image-info:
+    description: Image metadata from build-runtime-image
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGE_INFO: ${{ inputs.image-info }}
+      run: python "$GITHUB_ACTION_PATH/verify.py" "$IMAGE_INFO"

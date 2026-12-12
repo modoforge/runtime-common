@@ -1,0 +1,39 @@
+name: Verify runtime installation
+description: Install and check a matrix runtime or smoke-test all runtimes in separate virtual environments
+inputs:
+  runtime:
+    description: Single runtime to install into the prepared matrix job environment
+    required: false
+  dependencies:
+    description: Additional packages required by the installed CLI in each isolated environment
+    required: false
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RUNTIME: ${{ inputs.runtime }}
+        DEPENDENCIES: ${{ inputs.dependencies }}
+        MODOFORGE_HOME: ${{ runner.temp }}/modoforge
+      run: |
+        verify_install() {
+          local interpreter=$1 runtime_dir=$2
+          "$interpreter" -m pip install --no-deps ./runtime-common "$runtime_dir"
+          "$interpreter" -I -c 'import modoforge_runtime_protocol, modoforge_runtime_common, modoforge_runtime_server_common'
+          "$interpreter" -I runtime-common/scripts/check_provider_manifests.py "$runtime_dir"
+        }
+
+        if [[ -n "$RUNTIME" ]]; then
+          verify_install python "runtimes/$RUNTIME"
+        else
+          read -ra packages <<< "$DEPENDENCIES"
+          for runtime in runtimes/*/; do
+            dest=$(mktemp -d)
+            python -m venv "$dest/env"
+            if (( ${#packages[@]} )); then
+              "$dest/env/bin/python" -m pip install "${packages[@]}"
+            fi
+            verify_install "$dest/env/bin/python" "$runtime"
+            rm -rf "$dest"
+          done
+        fi

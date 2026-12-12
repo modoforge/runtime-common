@@ -19,94 +19,53 @@ After it merges, fetch and check out the final upstream commit inside the submod
 Commit the submodule pointer and consumer adaptations together. The repository
 uses the pinned common source directly for local and image installations.
 
-## Shell installer engine
+## Unified phased installer engine
 
-The canonical sourceable installer engine lives at `scripts/install.sh`. It owns
-runtime-neutral profile/install-directory parsing, path initialization, GitHub
-mirror setup, Python and venv management, pip dispatch, launcher generation,
-JSON-safe install-manifest generation, manifest finalization, and lifecycle
-ordering. Runtime-specific dependency resolution remains in explicit hooks.
+The canonical installer engine lives under `scripts/install/` and is physically
+partitioned into three directories so Docker BuildKit layer caching is insulated
+from unrelated script edits:
 
-The engine has API version `MODOFORGE_RUNTIME_INSTALLER_API_VERSION=1` and is not
-a standalone installer. A runtime entrypoint declares its identity, profiles,
-Python policy, launchers, and required `runtime_install_dependencies` hook before
-sourcing `runtime-common/scripts/install.sh` and calling
-`installer_main "$@"`.
+- `scripts/install/deps/`: `common.sh`, `extract_deps.py`, `base_guard.py`, and
+  `image_deps.sh` (Stage 1: base validation, apt packages, third-party sources,
+  compiled extensions, and third-party Python dependencies).
+- `scripts/install/app/`: `image_install_pkg.sh`, `image_app.sh`, and
+  `write_contract.py` (Stage 2: offline `--no-deps --no-build-isolation` package
+  install, dependency check, base protection verification, launcher auto-discovery,
+  and `manifest.json` generation).
+- `scripts/install/local/`: `engine.sh` (host-only local venv installer supporting
+  `--phase all|deps|app`; never mounted into container builds).
 
-Supported lifecycle hooks are:
+Each runtime provides a thin `runtimes/<runtime>/scripts/install/install.sh`
+entrypoint that sets `RUNTIME_DIR` and `RUNTIME_COMMON_DIR`, sources
+`runtime-common/scripts/install/local/engine.sh`, and calls `installer_main "$@"`.
+All environment requirements, dependency constraints (`constraints`), and apt
+packages (`apt.runtime` / `apt.build`) are declared in `pyproject.toml`
+([runtime-config.md](runtime-config.md)); standalone `constraints.txt` files and
+`image-install-hook.sh` scripts are not used.
 
-- `runtime_validate_profile` and `runtime_validate_host`;
-- `runtime_prepare_sources`;
-- `runtime_python_is_compatible` and `runtime_print_python_hint`;
-- `runtime_create_environment` for non-standard environment managers;
-- required `runtime_install_dependencies`;
-- `runtime_configure_launchers` and `runtime_manifest_extra_json`;
-- `runtime_after_install` and `runtime_print_summary_extra`.
+Optional per-runtime hooks are split by phase and shared between local and image
+installs:
 
-Declaring a non-empty `RUNTIME_CUDA_TAGS` array enables `--cuda` for
-CUDA-backed profiles. The literal `cuda` profile is CUDA-backed by default;
-`RUNTIME_CUDA_PROFILES` declares a complete custom set such as
-`(cuda deepspeed)`. The base manifest records `cudaTag` only for an installed
-CUDA-backed profile with a tag selection. Launcher hooks may set fixed
-`RUNTIME_LAUNCHER_ENV_NAMES`/`VALUES` pairs or validated
-`RUNTIME_LAUNCHER_DEFAULT_ENV_NAMES`/`VALUES` pairs whose caller-provided value
-wins at launcher execution time.
+- `scripts/install/deps/deps.sh`: `runtime_validate_host`,
+  `runtime_prepare_sources`, `runtime_install_extra_deps`, `runtime_after_deps`,
+  plus optional `runtime_usage_extra` / `runtime_parse_option`.
+- `scripts/install/app/app.sh`: `RUNTIME_MODEL_DOMAIN`,
+  `RUNTIME_EXTRA_LAUNCHERS`, `runtime_configure_launchers`,
+  `runtime_manifest_extra_json`, `runtime_after_app`, and
+  `runtime_print_summary_extra`.
 
-Source runtimes may use `runtime_parse_option` for runtime-owned installer
-flags, set `RUNTIME_PREPARE_SOURCES_AFTER_DEPENDENCIES=1` when dependency order
-requires a late checkout, and declare validated
-`RUNTIME_LAUNCHER_PREPEND_PATH_NAMES`/`VALUES` pairs. Path prepends retain the
-caller's existing value at launcher execution time without raw shell injection.
-
-Common detailed Python installation guidance derives its requirement from
-`RUNTIME_PYTHON_MIN`/`RUNTIME_PYTHON_MAX_EXCLUSIVE` and its concrete install
-example from `RUNTIME_UV_PYTHON_VERSION`. Homebrew guidance is included
-automatically on macOS. `RUNTIME_PYTHON_DESCRIPTION` and
-`RUNTIME_PYTHON_HINT_MESSAGE` remain optional overrides. Cache paths and their environment
-variables belong to each Python runtime's `configure_runtime_environment()`;
-the shell installer only prepares install, launcher, and model-domain roots.
-
-Lockfile-owned environments may set
-`RUNTIME_PREPARE_SOURCES_PHASE=before-environment` when the environment manager
-needs an upstream project and lock before creating the environment. Setting
-`RUNTIME_ENVIRONMENT_OWNS_PYTHON=1` skips common Python selection and requires a
-`runtime_create_environment` hook; the hook must create an executable
-`${VENV_DIR}/bin/python`. ACE-Step combines both declarations so upstream `uv`
-owns Python 3.11 discovery and performs its exact frozen sync before the local
-ModoForge runtime package is installed and checked.
-
-Strict CUDA/source-build adopters use `installer_resolve_cuda_toolkit()` and
-`installer_require_cpp_compiler()` for build prerequisites,
-`installer_env_flag_enabled()` for validated opt-out flags,
-`installer_replace_managed_symlink()` for upstream model links, and the optional
-clone-filter argument of `installer_checkout_source()`. Native dependency names,
-versions, ordering, and diagnostics remain runtime-owned.
-
-Minimal adopter shape:
+Minimal runtime entrypoint (`runtimes/<runtime>/scripts/install/install.sh`):
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
-RUNTIME_NAME="example"
-RUNTIME_PROFILES=(cpu cuda)
-RUNTIME_PYTHON_MIN="3.10"
-RUNTIME_UV_PYTHON_VERSION="3.12"
-RUNTIME_LAUNCHERS=(generate generate doctor doctor models-list "models list")
-
-runtime_install_dependencies() {
-    installer_venv_pip install --upgrade pip wheel
-    installer_venv_pip install "${RUNTIME_COMMON_ROOT}" "${PACKAGE_ROOT}"
-}
-
-RUNTIME_COMMON_ROOT="$(cd "$(dirname "$0")/../../../runtime-common" && pwd)"
-source "${RUNTIME_COMMON_ROOT}/scripts/install.sh"
+RUNTIME_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+RUNTIME_COMMON_DIR="$(cd "${RUNTIME_DIR}/../../runtime-common" && pwd)"
+export RUNTIME_DIR RUNTIME_COMMON_DIR
+source "${RUNTIME_COMMON_DIR}/scripts/install/local/engine.sh"
 installer_main "$@"
 ```
-
-The engine deliberately does not contain Torch/CUDA matrices, model/provider
-names, system-package installation, source patches, or native-extension build
-policy.
 
 Known CLI failures optionally use a JSON envelope written only to stderr via
 `--envelope-error`; successful protocol output remains on stdout. Environment

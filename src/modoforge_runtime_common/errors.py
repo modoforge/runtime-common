@@ -58,6 +58,13 @@ class InvalidArgumentError(RuntimeError_):
     reason = "invalid_argument"
 
 
+class UnsupportedOperationError(InvalidArgumentError):
+    """The requested operation is unsupported by the runtime or provider."""
+
+    exit_code = 40
+    reason = "unsupported_operation"
+
+
 class ProviderExecutionError(RuntimeError_):
     """Provider loading or inference failed after request validation."""
 
@@ -101,6 +108,7 @@ __all__ = [
     "RuntimeError_",
     "MissingDependencyError",
     "InvalidArgumentError",
+    "UnsupportedOperationError",
     "ProviderExecutionError",
     "TimeoutRuntimeError",
     "RuntimeErrorEnvelope",

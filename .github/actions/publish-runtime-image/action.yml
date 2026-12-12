@@ -1,0 +1,44 @@
+name: Publish runtime image
+description: Push the verified local image to GHCR with its commit and release tags
+inputs:
+  image-info:
+    description: Image metadata from build-runtime-image
+    required: true
+  token:
+    description: GitHub token with packages write permission
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Require a manual release from main
+      shell: bash
+      run: |
+        [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+    - uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.token }}
+    - name: Publish the commit tag first and the default alias last
+      shell: bash
+      env:
+        IMAGE_INFO: ${{ inputs.image-info }}
+      run: |
+        image=$(jq -er '.tags[0]' "$IMAGE_INFO")
+        runtime=$(jq -er '.runtime' "$IMAGE_INFO")
+        [[ "$image" == "local/${runtime}-runtime:"* ]] || {
+          echo "Expected release tags from --load-for-publish, got $image" >&2
+          exit 1
+        }
+        repository="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${runtime}-runtime"
+        # The first automatic tag is the profile, or the CUDA tag for a non-default variant.
+        tags=("${image##*:}-$GITHUB_SHA")
+        mapfile -t aliases < <(jq -r '.tags[1:][]' "$IMAGE_INFO")
+        for alias in "${aliases[@]}"; do
+          tags+=("${alias##*:}")
+        done
+        tags+=("${image##*:}")
+        for tag in "${tags[@]}"; do
+          docker tag "$image" "$repository:$tag"
+          docker push "$repository:$tag"
+        done

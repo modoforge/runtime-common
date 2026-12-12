@@ -718,6 +718,17 @@ def test_single_provider_manifest_accepts_omitted_or_explicit_kind(capsys):
     assert explicit["kind"] == "asr"
 
 
+def test_doctor_environment_only_preserves_check_failures():
+    cli = RuntimeCLI(_runtime_spec(), prog="demo-cmd")
+    cli.register_doctor((lambda args: 1,), environment_checks=(lambda args: 0,))
+    assert cli.run(["doctor", "--environment-only"]) == 0
+    assert cli.run(["doctor"]) == 1
+
+    cli = RuntimeCLI(_runtime_spec(), prog="demo-cmd")
+    cli.register_doctor((), environment_checks=(lambda args: 2,))
+    assert cli.run(["doctor", "--environment-only"]) == 2
+
+
 def test_runtime_cli_doctor_prints_common_header_and_runs_checks(capsys):
     runtime = _runtime_spec()
     calls: list[str] = []

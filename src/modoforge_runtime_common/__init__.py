@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+from .alignment import build_alignment_response, parse_alignment_request
 from .audit import serialize_for_json, write_request_audit
 from .cli import make_common_parser, run_cli
+from .component_engine import (
+    ComponentEngineBase,
+    check_component_runtime_health,
+    check_composable_loras,
+    check_preloaded_loras,
+    validate_seed,
+)
 from .command_arguments import (
     DeclaredCommand,
     add_command_arguments,
@@ -31,6 +39,7 @@ from .errors import (
     RuntimeError_,
     RuntimeErrorEnvelope,
     TimeoutRuntimeError,
+    UnsupportedOperationError,
     envelope_from_exc,
 )
 from .environment import (
@@ -91,6 +100,14 @@ from .params import (
     register_arguments,
     resolve_request_value,
 )
+from .providers import (
+    ASRProvider,
+    ForcedAlignmentProvider,
+    HealthCheckProvider,
+    SpeechEnhancementProvider,
+    TTSProvider,
+    VADProvider,
+)
 from .request import (
     assemble_provider_kwargs,
     build_request_bags,
@@ -114,6 +131,7 @@ __all__ = [
     "RuntimeError_",
     "MissingDependencyError",
     "InvalidArgumentError",
+    "UnsupportedOperationError",
     "ProviderExecutionError",
     "TimeoutRuntimeError",
     "RuntimeErrorEnvelope",
@@ -197,4 +215,17 @@ __all__ = [
     "RuntimeCLI",
     "CommandHandler",
     "DoctorCheck",
+    "parse_alignment_request",
+    "build_alignment_response",
+    "ComponentEngineBase",
+    "check_component_runtime_health",
+    "check_composable_loras",
+    "check_preloaded_loras",
+    "validate_seed",
+    "HealthCheckProvider",
+    "TTSProvider",
+    "ASRProvider",
+    "VADProvider",
+    "ForcedAlignmentProvider",
+    "SpeechEnhancementProvider",
 ]

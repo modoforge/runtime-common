@@ -1,0 +1,26 @@
+name: Verify runtime repository
+description: Check the common submodule, runtime sources, install scripts and image declarations
+inputs:
+  python-version:
+    description: Python version for repository checks
+    default: '3.12'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Verify pinned common and runtime source layout
+      shell: bash
+      run: |
+        test "$(git config -f .gitmodules --get submodule.runtime-common.url)" = https://github.com/modoforge/runtime-common.git
+        test "$(git ls-tree HEAD runtime-common | cut -d' ' -f1)" = 160000
+        test "$(git rev-parse HEAD:runtime-common)" = "$(git -C runtime-common rev-parse HEAD)"
+        test -z "$(find runtimes -path '*/src/modoforge_runtime_*' -type d -print)"
+        for runtime in runtimes/*/; do
+          test -f "${runtime}scripts/install/install.sh"
+          find "${runtime}scripts" -name '*.sh' -print0 | while IFS= read -r -d '' script; do
+            bash -n "$script"
+          done
+        done
+    - uses: ./runtime-common/.github/actions/check-runtime-images

@@ -1,0 +1,23 @@
+name: Test runtime sources
+description: Run the repository test suite or the test suite of each runtime
+inputs:
+  test-layout:
+    description: Location of the test suites (repository or runtime)
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TEST_LAYOUT: ${{ inputs.test-layout }}
+      run: |
+        python -m pip install pytest numpy fastapi pydantic 'httpx<0.29' httpx2 uvicorn huggingface-hub python-multipart requests pillow pyyaml psutil
+        case "$TEST_LAYOUT" in
+          repository) python -m pytest -q tests ;;
+          runtime)
+            for runtime in runtimes/*/; do
+              (cd "$runtime" && PYTHONPATH=src:../../runtime-common/src python -m pytest -q tests)
+            done
+            ;;
+          *) echo "Unknown test layout: $TEST_LAYOUT" >&2; exit 1 ;;
+        esac
