@@ -59,9 +59,15 @@ def test_a_later_option_never_changes_an_earlier_one() -> None:
 
 def test_every_row_resolves_back_to_itself() -> None:
     for slot in MODEL["component_options"].values():
+        slot_components = {comp for row in slot["choices"] for comp in row[-1]}
         for row in slot["choices"]:
-            _values, components = resolve_components(MODEL, dict(zip(slot["parameters"], row)))
-            assert set(row[-1]) <= set(components)
+            requested = dict(zip(slot["parameters"], row))
+            values, components = resolve_components(MODEL, requested)
+            for key, expected in requested.items():
+                assert values[key] == expected
+            expected_set = set(row[-1])
+            assert expected_set <= set(components)
+            assert (slot_components - expected_set).isdisjoint(components)
 
 
 def test_option_keys_and_choices_span_the_models() -> None:

@@ -78,6 +78,7 @@ def create_app(
     state_file: Path,
     endpoint: dict[str, Any],
     parent_pid: int,
+    shutdown_thread_factory: Any = threading.Thread,
 ) -> Any:
     from .router import create_tts_router
 
@@ -91,7 +92,7 @@ def create_app(
         auth_token=auth_token,
         routers=(create_tts_router(session),),
         preserve_validation_errors=True,
-        shutdown_thread_factory=threading.Thread,
+        shutdown_thread_factory=shutdown_thread_factory,
         track_requests=False,
         mark_stopping_on_lifespan_exit=False,
     )

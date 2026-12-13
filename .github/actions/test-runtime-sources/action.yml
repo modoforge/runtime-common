@@ -15,7 +15,10 @@ runs:
         case "$TEST_LAYOUT" in
           repository) python -m pytest -q tests ;;
           runtime)
-            for runtime in runtimes/*/; do
+            shopt -s nullglob
+            runtimes=(runtimes/*/)
+            test "${#runtimes[@]}" -gt 0
+            for runtime in "${runtimes[@]}"; do
               (cd "$runtime" && PYTHONPATH=src:../../runtime-common/src python -m pytest -q tests)
             done
             ;;

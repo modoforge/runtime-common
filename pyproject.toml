@@ -14,4 +14,4 @@ module-name = ["modoforge_runtime_protocol", "modoforge_runtime_common", "modofo
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]

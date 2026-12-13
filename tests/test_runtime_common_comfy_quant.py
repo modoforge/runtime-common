@@ -1,22 +1,47 @@
-"""Contract tests for the shared comfy-kitchen checkpoint reader (pure-Python surface)."""
+"""Contract tests for the shared comfy-kitchen checkpoint reader and ``WeightFiles``."""
 
 from __future__ import annotations
 
-import importlib
-import sys
+import json
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-COMMON_SRC = ROOT / "src"
-sys.path.insert(0, str(COMMON_SRC))
-for module_name in list(sys.modules):
-    if module_name == "modoforge_runtime_common" or module_name.startswith("modoforge_runtime_common."):
-        sys.modules.pop(module_name, None)
-importlib.invalidate_caches()
+from modoforge_runtime_common import comfy_quant
 
-from modoforge_runtime_common import comfy_quant  # noqa: E402
+
+class _Handle:
+    def __init__(self, tensors: dict, metadata: dict | None = None) -> None:
+        self.tensors = tensors
+        self._metadata = metadata or {}
+
+    def keys(self) -> list[str]:
+        return list(self.tensors)
+
+    def get_tensor(self, key: str):
+        return self.tensors[key]
+
+    def metadata(self) -> dict:
+        return self._metadata
+
+
+@pytest.fixture
+def torch_mod():
+    pytest.importorskip("torch.nn")
+    import torch
+
+    return torch
+
+
+@pytest.fixture
+def comfy_kitchen_env(torch_mod):
+    pytest.importorskip("comfy_kitchen")
+    from comfy_kitchen.tensor import QuantizedTensor
+
+    int8 = torch_mod.tensor([[1, -2, 3, -4], [5, -6, 7, -8]], dtype=torch_mod.int8)
+    scale = torch_mod.tensor([[0.5], [0.25]], dtype=torch_mod.float32)
+    descriptor = torch_mod.frombuffer(bytearray(b'{"format": "int8_tensorwise"}'), dtype=torch_mod.uint8)
+    return torch_mod, QuantizedTensor, int8, scale, descriptor
 
 
 def test_group_entries_collects_quantized_roles_and_plain_keys() -> None:
@@ -29,7 +54,8 @@ def test_group_entries_collects_quantized_roles_and_plain_keys() -> None:
     groups, plain = comfy_quant.group_entries(keys)
     assert set(groups) == {"blocks.0.attn.qkv_proj", "blocks.0.mlp.fc1"}
     assert groups["blocks.0.attn.qkv_proj"] == {
-        "weight": "blocks.0.attn.qkv_proj.weight", "weight_scale": "blocks.0.attn.qkv_proj.weight_scale",
+        "weight": "blocks.0.attn.qkv_proj.weight",
+        "weight_scale": "blocks.0.attn.qkv_proj.weight_scale",
         "comfy_quant": "blocks.0.attn.qkv_proj.comfy_quant",
     }
     assert set(groups["blocks.0.mlp.fc1"]) == {"weight", "weight_s_rel", "weight_s_channel", "comfy_quant"}
@@ -87,47 +113,15 @@ def test_layout_table_covers_every_supported_format() -> None:
     assert comfy_quant.LAYOUT_FOR_FORMAT["nvfp4"] == "TensorCoreNVFP4Layout"
 
 
-def test_split_and_reorder_rows_share_tensor_wide_scales() -> None:
-    torch = pytest.importorskip("torch")
-    if not hasattr(torch, "arange"):
-        pytest.skip("real torch not installed in this environment")
-    weight = torch.arange(32, dtype=torch.int8).reshape(8, 4)
-    per_row = torch.arange(8, dtype=torch.float32).reshape(8, 1)
-    shared = torch.tensor(0.5)
-    tensors = {"weight": weight, "weight_scale": per_row, "input_scale": shared}
-    parts = comfy_quant.split_rows({"format": "int8_tensorwise"}, tensors, ((0, 4), (4, 8)))
-    assert torch.equal(parts[1]["weight"], weight[4:]) and torch.equal(parts[1]["weight_scale"], per_row[4:])
-    assert parts[0]["input_scale"] is shared and parts[1]["input_scale"] is shared
-    swapped = comfy_quant.reorder_rows({"format": "float8_e4m3fn"}, {"weight": weight, "weight_scale": shared}, ((4, 8), (0, 4)))
-    assert torch.equal(swapped["weight"], torch.cat([weight[4:], weight[:4]])) and swapped["weight_scale"] is shared
-    with pytest.raises(ValueError, match="align to 16"):
-        comfy_quant.split_rows({"format": "nvfp4"}, tensors, ((0, 4), (4, 8)))
-
-
-class _Handle:
-    def __init__(self, tensors: dict, metadata: dict | None = None) -> None:
-        self.tensors = tensors
-        self._metadata = metadata or {}
-
-    def keys(self) -> list[str]:
-        return list(self.tensors)
-
-    def get_tensor(self, key: str):
-        return self.tensors[key]
-
-    def metadata(self) -> dict:
-        return self._metadata
-
-
 def test_header_declared_quantization_groups_modules_without_comfy_quant_tensors() -> None:
-    import json
-
     declared = comfy_quant.declared_quantization({
         "_quantization_metadata": json.dumps({"layers": {"single_blocks.0.q_proj": {"format": "nvfp4"}}}),
         "format": "pt",
     })
     assert declared == {"single_blocks.0.q_proj": {"format": "nvfp4"}}
-    assert comfy_quant.declared_quantization(None) == {} and comfy_quant.declared_quantization({"format": "pt"}) == {}
+    assert comfy_quant.declared_quantization(None) == {}
+    assert comfy_quant.declared_quantization({"format": "pt"}) == {}
+
     keys = [
         "single_blocks.0.q_proj.weight", "single_blocks.0.q_proj.weight_scale", "single_blocks.0.q_proj.weight_scale_2",
         "single_blocks.0.q_proj.input_scale", "single_blocks.1.q_proj.weight", "txt_in.weight",
@@ -136,65 +130,12 @@ def test_header_declared_quantization_groups_modules_without_comfy_quant_tensors
     assert set(groups) == {"single_blocks.0.q_proj"}
     assert set(groups["single_blocks.0.q_proj"]) == {"weight", "weight_scale", "weight_scale_2", "input_scale"}
     assert plain == ("single_blocks.1.q_proj.weight", "txt_in.weight")
-    # A declared prefix with no tensors in this key batch (another streamed block) is simply absent.
+
     groups, plain = comfy_quant.group_entries(["txt_in.weight"], declared)
-    assert groups == {} and plain == ("txt_in.weight",)
+    assert groups == {}
+    assert plain == ("txt_in.weight",)
     with pytest.raises(ValueError, match="lacks a string format"):
         comfy_quant.declared_quantization({"_quantization_metadata": json.dumps({"layers": {"x": {}}})})
-
-
-def test_quantized_linear_declared_fp32_is_dequantized_to_fp32() -> None:
-    torch = pytest.importorskip("torch")
-    if not hasattr(torch, "arange"):
-        pytest.skip("real torch not installed in this environment")
-    pytest.importorskip("comfy_kitchen")
-    from comfy_kitchen.tensor import QuantizedTensor
-
-    model = torch.nn.ModuleDict({"proj_out": torch.nn.Linear(4, 2), "head": torch.nn.Linear(4, 2)})
-    model["proj_out"].to(torch.float32)
-    model["head"].to(torch.bfloat16)
-    int8 = torch.tensor([[1, -2, 3, -4], [5, -6, 7, -8]], dtype=torch.int8)
-    scale = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
-    descriptor = torch.frombuffer(bytearray(b'{"format": "int8_tensorwise"}'), dtype=torch.uint8)
-    handle = _Handle({
-        f"{name}.{role}": tensor
-        for name in ("proj_out", "head")
-        for role, tensor in (("weight", int8), ("weight_scale", scale), ("comfy_quant", descriptor))
-    })
-    report = comfy_quant.load_tensors(
-        model, handle, handle.keys(), translate=lambda key: (key,), compute_dtype=torch.bfloat16,
-        cast_to_model_dtype=True,
-    )
-    assert (report.quantized, report.dequantized) == (1, 1)
-    assert not isinstance(model["proj_out"].weight, QuantizedTensor)
-    assert model["proj_out"].weight.dtype == torch.float32
-    assert torch.equal(model["proj_out"].weight, int8.to(torch.float32) * scale)
-    assert isinstance(model["head"].weight, QuantizedTensor)
-
-
-def test_header_declared_descriptors_fill_every_module_of_a_key_batch() -> None:
-    torch = pytest.importorskip("torch")
-    if not hasattr(torch, "arange"):
-        pytest.skip("real torch not installed in this environment")
-    pytest.importorskip("comfy_kitchen")
-    import json
-
-    from comfy_kitchen.tensor import QuantizedTensor
-
-    model = torch.nn.ModuleDict({"first": torch.nn.Linear(4, 2), "second": torch.nn.Linear(4, 2)}).to(torch.bfloat16)
-    int8 = torch.tensor([[1, -2, 3, -4], [5, -6, 7, -8]], dtype=torch.int8)
-    scale = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
-    layers = {name: {"format": "int8_tensorwise"} for name in ("first", "second")}
-    handle = _Handle(
-        {f"{name}.{role}": tensor for name in layers for role, tensor in (("weight", int8), ("weight_scale", scale))},
-        {"_quantization_metadata": json.dumps({"layers": layers})},
-    )
-    report = comfy_quant.load_tensors(
-        model, handle, handle.keys(), translate=lambda key: (key,), compute_dtype=torch.bfloat16,
-        cast_to_model_dtype=True,
-    )
-    assert report.quantized == 2
-    assert all(isinstance(model[name].weight, QuantizedTensor) for name in layers)
 
 
 def test_awq_input_scale_is_a_side_tensor_of_its_quantized_module() -> None:
@@ -206,27 +147,102 @@ def test_awq_input_scale_is_a_side_tensor_of_its_quantized_module() -> None:
     groups, plain = comfy_quant.group_entries(keys)
     assert plain == ("model.layers.0.input_layernorm.weight",)
     assert "pre_quant_scale" in groups["model.layers.0.mlp.down_proj"]
-    # Indexed by input channel: shared by every row block of a fused projection, absent from most modules.
-    assert "pre_quant_scale" in comfy_quant.OPTIONAL_ROLES and "pre_quant_scale" not in comfy_quant.ROW_ROLES
+    assert "pre_quant_scale" in comfy_quant.OPTIONAL_ROLES
+    assert "pre_quant_scale" not in comfy_quant.ROW_ROLES
 
 
-def test_awq_input_scale_multiplies_the_input_or_folds_into_a_dense_weight() -> None:
-    torch = pytest.importorskip("torch")
-    if not hasattr(torch, "arange"):
-        pytest.skip("real torch not installed in this environment")
-    pytest.importorskip("comfy_kitchen")
-    from comfy_kitchen.tensor import QuantizedTensor
+def test_split_and_reorder_rows_share_tensor_wide_scales(torch_mod) -> None:
+    torch = torch_mod
+    weight = torch.arange(32, dtype=torch.int8).reshape(8, 4)
+    per_row = torch.arange(8, dtype=torch.float32).reshape(8, 1)
+    shared = torch.tensor(0.5)
+    tensors = {"weight": weight, "weight_scale": per_row, "input_scale": shared}
 
+    parts = comfy_quant.split_rows({"format": "int8_tensorwise"}, tensors, ((0, 4), (4, 8)))
+    assert torch.equal(parts[1]["weight"], weight[4:])
+    assert torch.equal(parts[1]["weight_scale"], per_row[4:])
+    assert parts[0]["input_scale"] is shared
+    assert parts[1]["input_scale"] is shared
+
+    swapped = comfy_quant.reorder_rows({"format": "float8_e4m3fn"}, {"weight": weight, "weight_scale": shared}, ((4, 8), (0, 4)))
+    assert torch.equal(swapped["weight"], torch.cat([weight[4:], weight[:4]]))
+    assert swapped["weight_scale"] is shared
+    with pytest.raises(ValueError, match="align to 16"):
+        comfy_quant.split_rows({"format": "nvfp4"}, tensors, ((0, 4), (4, 8)))
+
+
+def test_weight_files_read_every_dtype_across_shards(tmp_path: Path, torch_mod) -> None:
+    torch = torch_mod
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    torch.manual_seed(0)
+
+    first = {"a.weight": torch.randn(3, 5), "a.steps": torch.arange(7, dtype=torch.int64), "a.flag": torch.tensor(True)}
+    second = {"b.weight": torch.randn(4, 2).to(torch.bfloat16), "b.codes": torch.arange(6, dtype=torch.int8).reshape(2, 3), "b.empty": torch.zeros(0)}
+    safetensors_torch.save_file(first, str(tmp_path / "first.safetensors"), metadata={"format": "pt"})
+    safetensors_torch.save_file(second, str(tmp_path / "second.safetensors"))
+
+    files = comfy_quant.WeightFiles([tmp_path / "first.safetensors", tmp_path / "second.safetensors"])
+    assert set(files.keys()) == set(first) | set(second)
+    assert files.metadata() == {"format": "pt"}
+    assert files.header["b.codes"]["shape"] == [2, 3]
+    for key, expected in (first | second).items():
+        actual = files.get_tensor(key)
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        assert torch.equal(actual, expected)
+    with pytest.raises(ValueError, match="more than one weight file"):
+        comfy_quant.WeightFiles([tmp_path / "first.safetensors", tmp_path / "first.safetensors"])
+
+
+def test_quantized_linear_declared_fp32_is_dequantized_to_fp32(comfy_kitchen_env) -> None:
+    torch, QuantizedTensor, int8, scale, descriptor = comfy_kitchen_env
+    model = torch.nn.ModuleDict({"proj_out": torch.nn.Linear(4, 2), "head": torch.nn.Linear(4, 2)})
+    model["proj_out"].to(torch.float32)
+    model["head"].to(torch.bfloat16)
+    handle = _Handle({
+        f"{name}.{role}": tensor
+        for name in ("proj_out", "head")
+        for role, tensor in (("weight", int8), ("weight_scale", scale), ("comfy_quant", descriptor))
+    })
+
+    report = comfy_quant.load_tensors(
+        model, handle, handle.keys(), translate=lambda key: (key,), compute_dtype=torch.bfloat16,
+        cast_to_model_dtype=True,
+    )
+    assert (report.quantized, report.dequantized) == (1, 1)
+    assert not isinstance(model["proj_out"].weight, QuantizedTensor)
+    assert model["proj_out"].weight.dtype == torch.float32
+    assert torch.equal(model["proj_out"].weight, int8.to(torch.float32) * scale)
+    assert isinstance(model["head"].weight, QuantizedTensor)
+
+
+def test_header_declared_descriptors_fill_every_module_of_a_key_batch(comfy_kitchen_env) -> None:
+    torch, QuantizedTensor, int8, scale, _descriptor = comfy_kitchen_env
+    model = torch.nn.ModuleDict({"first": torch.nn.Linear(4, 2), "second": torch.nn.Linear(4, 2)}).to(torch.bfloat16)
+    layers = {name: {"format": "int8_tensorwise"} for name in ("first", "second")}
+    handle = _Handle(
+        {f"{name}.{role}": tensor for name in layers for role, tensor in (("weight", int8), ("weight_scale", scale))},
+        {"_quantization_metadata": json.dumps({"layers": layers})},
+    )
+
+    report = comfy_quant.load_tensors(
+        model, handle, handle.keys(), translate=lambda key: (key,), compute_dtype=torch.bfloat16,
+        cast_to_model_dtype=True,
+    )
+    assert report.quantized == 2
+    assert all(isinstance(model[name].weight, QuantizedTensor) for name in layers)
+
+
+def test_awq_input_scale_multiplies_the_input_or_folds_into_a_dense_weight(comfy_kitchen_env) -> None:
+    torch, QuantizedTensor, int8, scale, descriptor = comfy_kitchen_env
     model = torch.nn.ModuleDict({
-        "kept": torch.nn.Linear(4, 2, bias=False), "dense": torch.nn.Linear(4, 2, bias=False),
+        "kept": torch.nn.Linear(4, 2, bias=False),
+        "dense": torch.nn.Linear(4, 2, bias=False),
         "table": torch.nn.Embedding(2, 4),
     })
     model["kept"].to(torch.bfloat16)
     model["table"].to(torch.bfloat16)
-    int8 = torch.tensor([[1, -2, 3, -4], [5, -6, 7, -8]], dtype=torch.int8)
-    scale = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
     channels = torch.tensor([2.0, 0.5, 4.0, 1.0], dtype=torch.bfloat16)
-    descriptor = torch.frombuffer(bytearray(b'{"format": "int8_tensorwise"}'), dtype=torch.uint8)
     tensors = {
         f"{name}.{role}": tensor
         for name in ("kept", "dense")
@@ -237,19 +253,20 @@ def test_awq_input_scale_multiplies_the_input_or_folds_into_a_dense_weight() -> 
     tensors |= {"table.weight": int8, "table.weight_scale": scale, "table.comfy_quant": descriptor}
     handle = _Handle(tensors)
     load = dict(translate=lambda key: (key,), compute_dtype=torch.bfloat16, cast_to_model_dtype=True)
+
     report = comfy_quant.load_tensors(model, handle, handle.keys(), **load)
     assert (report.quantized, report.dequantized) == (1, 2)
     plain = int8.to(torch.float32) * scale
-    # A dequantized weight absorbs the scale; a quantized one keeps it as a buffer applied to the input.
     assert torch.equal(model["dense"].weight, plain * channels.float())
-    assert "pre_quant_scale" not in model["dense"]._buffers
+    assert "pre_quant_scale" not in dict(model["dense"].named_buffers())
     assert isinstance(model["kept"].weight, QuantizedTensor)
     assert torch.equal(model["kept"].pre_quant_scale, channels)
     assert torch.equal(model["table"].weight, plain.to(torch.bfloat16))
+
     sample = torch.tensor([[1.0, 2.0, -1.0, 0.5], [0.0, 1.0, 1.0, -2.0]])
     expected = model["dense"](sample)
     assert torch.allclose(model["kept"](sample.to(torch.bfloat16)).float(), expected, rtol=0.05, atol=0.05)
-    # Streamed weights are loaded again and again: the hook is installed once.
+
+    # Reloading streamed weights must remain idempotent (must not multiply pre_quant_scale twice).
     comfy_quant.load_tensors(model, handle, [key for key in handle.keys() if key.startswith("kept.")], **load)
-    assert len(model["kept"]._forward_pre_hooks) == 1
     assert torch.allclose(model["kept"](sample.to(torch.bfloat16)).float(), expected, rtol=0.05, atol=0.05)

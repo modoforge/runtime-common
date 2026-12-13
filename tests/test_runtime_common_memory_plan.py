@@ -2,23 +2,11 @@
 
 from __future__ import annotations
 
-import importlib
-import sys
-from pathlib import Path
-
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-COMMON_SRC = ROOT / "src"
-sys.path.insert(0, str(COMMON_SRC))
-for module_name in list(sys.modules):
-    if module_name == "modoforge_runtime_common" or module_name.startswith("modoforge_runtime_common."):
-        sys.modules.pop(module_name, None)
-importlib.invalidate_caches()
-
-from modoforge_runtime_common import memory_plan  # noqa: E402
-from modoforge_runtime_common.errors import InvalidArgumentError  # noqa: E402
-from modoforge_runtime_common.memory_plan import Unit, place  # noqa: E402
+from modoforge_runtime_common import memory_env, memory_plan
+from modoforge_runtime_common.errors import InvalidArgumentError
+from modoforge_runtime_common.memory_plan import Unit, place
 
 GIB = 1024**3
 BUDGET = 23 * GIB
@@ -60,7 +48,8 @@ def test_fitting_tile_is_the_largest_that_fits_and_the_smallest_when_none_does()
 
 def test_unit_bytes() -> None:
     unit = _encoder()
-    assert unit.held_bytes == 0 and unit.total_bytes == 18 * GIB
+    assert unit.held_bytes == 0
+    assert unit.total_bytes == 18 * GIB
     unit.resident = 3
     assert unit.held_bytes == 5 * GIB
     unit.resident = 0
@@ -77,10 +66,8 @@ def test_a_device_that_holds_every_unit_keeps_them_resident() -> None:
 
 def test_first_use_takes_the_whole_device_and_the_denoiser_claims_it_back() -> None:
     encoder, denoiser = _encoder(), _denoiser()
-    # Nothing else is loaded yet: the encoder fits whole.
     assert place(encoder, [denoiser], budget=BUDGET, plan="auto") == "resident"
     assert encoder.resident == 16
-    # The denoiser evicts the idle encoder, then keeps 23 - 1 - 9 - 2 in flight = 11 blocks.
     assert place(denoiser, [encoder], budget=BUDGET, plan="auto") == "streamed"
     assert (denoiser.resident, encoder.resident) == (11, None)
 
@@ -88,14 +75,12 @@ def test_first_use_takes_the_whole_device_and_the_denoiser_claims_it_back() -> N
 def test_a_single_pass_unit_streams_through_the_room_idle_units_leave() -> None:
     encoder, denoiser = _encoder(), _denoiser(resident=11)
     assert place(encoder, [denoiser], budget=BUDGET, plan="auto") == "streamed"
-    # 23 - 12 held - 3 needed - 2 in flight = 6 blocks, and the denoiser keeps all of its own.
     assert (encoder.resident, denoiser.resident) == (6, 11)
 
 
 def test_staged_takes_the_device_whole_even_for_a_single_pass_unit() -> None:
     encoder, denoiser = _encoder(), _denoiser(resident=11)
     assert place(encoder, [denoiser], budget=BUDGET, plan="staged") == "staged"
-    # The encoder needs 19 GiB whole: the denoiser gives up eight blocks.
     assert (encoder.resident, denoiser.resident) == (16, 3)
     with pytest.raises(InvalidArgumentError, match="cannot hold text_encoder.*needs plan 'streamed'"):
         place(_encoder(), [_denoiser(resident=11)], budget=18 * GIB, plan="staged")
@@ -104,12 +89,10 @@ def test_staged_takes_the_device_whole_even_for_a_single_pass_unit() -> None:
 def test_a_whole_unit_evicts_tail_blocks_of_the_least_recently_run_unit_first() -> None:
     encoder, denoiser, vae = _encoder(resident=6), _denoiser(resident=11), _vae()
     assert place(vae, [encoder, denoiser], budget=BUDGET, plan="auto") == "staged"
-    # 3 GiB were free and the VAE needs 8: five encoder blocks go, the denoiser is untouched.
     assert (vae.resident, encoder.resident, denoiser.resident) == (0, 1, 11)
     vae = _vae()
     encoder, denoiser = _encoder(resident=0), _denoiser(resident=20)
     place(vae, [encoder, denoiser], budget=BUDGET, plan="auto")
-    # The encoder's trunk goes before the denoiser loses its tail.
     assert (encoder.resident, denoiser.resident) == (None, 14)
 
 
@@ -120,7 +103,6 @@ def test_a_named_plan_refuses_anything_slower() -> None:
     assert caught.value.reason == "memory_plan_unfit"
     with pytest.raises(InvalidArgumentError, match="memory plan 'staged' cannot hold transformer"):
         place(_denoiser(), [_encoder(resident=16)], budget=BUDGET, plan="staged")
-    # Evicting the encoder is all a 36 GiB device needs, which ``staged`` allows and ``resident`` does not.
     assert place(_denoiser(), [_encoder(resident=16)], budget=36 * GIB, plan="staged") == "staged"
     with pytest.raises(InvalidArgumentError, match="needs plan 'staged'"):
         place(_denoiser(), [_encoder(resident=16)], budget=36 * GIB, plan="resident")
@@ -128,14 +110,13 @@ def test_a_named_plan_refuses_anything_slower() -> None:
 
 
 def test_a_unit_the_device_cannot_hold_is_refused() -> None:
-    # Fully streamed, the denoiser still needs its trunk, its activations and two blocks in flight: 12 GiB.
     with pytest.raises(InvalidArgumentError, match="cannot hold transformer: its 12.0 GiB") as caught:
         place(_denoiser(), [], budget=4 * GIB, plan="auto")
-    assert caught.value.reason == "memory_plan_unfit" and "needs plan" not in str(caught.value)
+    assert caught.value.reason == "memory_plan_unfit"
+    assert "needs plan" not in str(caught.value)
     assert place(_denoiser(), [], budget=12 * GIB, plan="auto") == "streamed"
     with pytest.raises(InvalidArgumentError, match="cannot hold vae.*vae runs under resident, staged"):
         place(_vae(), [_denoiser(resident=0)], budget=7 * GIB, plan="auto")
-    # A stack whose component does not declare ``streamed`` only runs whole.
     whole_only = Unit("transformer", memory_plan.DEMAND_CLAIM, GIB, (GIB,) * 20, 9 * GIB, plans=("resident", "staged"))
     with pytest.raises(InvalidArgumentError, match="cannot hold transformer: its 30.0 GiB"):
         place(whole_only, [], budget=BUDGET, plan="auto")
@@ -144,32 +125,28 @@ def test_a_unit_the_device_cannot_hold_is_refused() -> None:
 def test_shared_memory_admits_a_unit_but_no_weights_are_planned_into_it() -> None:
     encoder, denoiser = _encoder(resident=16), _denoiser()
     assert place(denoiser, [encoder], budget=BUDGET, shared=8 * GIB, plan="auto") == "streamed"
-    # Exactly as without it: what is allocated on a full device lands in shared memory and runs far slower.
     assert (denoiser.resident, encoder.resident) == (11, None)
     vae, denoiser = _vae(), _denoiser(resident=0)
     assert place(vae, [denoiser], budget=7 * GIB, shared=2 * GIB, plan="auto") == "staged"
-    # 8 GiB in use on a 7 GiB device, with the idle trunk gone first: the caller reports what overflows.
     assert (vae.resident, denoiser.resident, vae.running_bytes) == (0, None, 8 * GIB)
     denoiser = _denoiser()
     assert place(denoiser, [], budget=10 * GIB, shared=2 * GIB, plan="auto") == "streamed"
-    assert denoiser.resident == 0 and denoiser.running_bytes == 12 * GIB
+    assert denoiser.resident == 0
+    assert denoiser.running_bytes == 12 * GIB
     with pytest.raises(InvalidArgumentError, match="4.0 GiB device budget plus 4.0 GiB shared GPU memory"):
         place(_denoiser(), [], budget=4 * GIB, shared=4 * GIB, plan="auto")
-    # Idle units still give room first, so it never keeps a placement resident.
     with pytest.raises(InvalidArgumentError, match="needs plan 'staged'"):
         place(_denoiser(), [_encoder(resident=16)], budget=BUDGET, shared=64 * GIB, plan="resident")
 
 
 def test_plan_requirements_follow_the_declared_units() -> None:
-    margin = 768
+    margin = memory_env.DEVICE_MARGIN_BYTES // memory_plan.MIB
     assert memory_plan.plan_requirements([_encoder(), _denoiser(), _vae()]) == {
-        # Every unit beside the largest activation; the largest unit with its own; trunk, activations and blocks in flight.
         "resident": {"vram_mib": 53 * 1024 + margin, "ram_mib": 4 * 1024},
         "staged": {"vram_mib": 30 * 1024 + margin, "ram_mib": 4 * 1024},
         "streamed": {"vram_mib": 12 * 1024 + margin, "ram_mib": 24 * 1024},
     }
     assert tuple(memory_plan.plan_requirements([_vae()])) == ("resident", "staged")
-    # A VAE that tiles on a small device still decodes whole beside resident units: only ``resident`` counts that.
     whole = Unit("vae", memory_plan.DEMAND_WHOLE, 5 * GIB, (), 12 * GIB, plans=("resident", "staged"))
     needs = memory_plan.plan_requirements([_encoder(), _denoiser(), _vae()], [_encoder(), _denoiser(), whole])
     assert needs["resident"]["vram_mib"] == 56 * 1024 + margin
@@ -181,7 +158,8 @@ def test_declared_units_carry_the_sum_and_the_largest_block() -> None:
     unit = memory_plan.declared_unit("transformer", memory_plan.DEMAND_CLAIM, stack, GIB)
     mib = memory_plan.MIB
     assert (unit.fixed_bytes, unit.block_bytes, unit.activation_bytes) == (GIB, (300 * mib, 200 * mib, 200 * mib, 200 * mib), GIB)
-    assert unit.streamable and unit.streaming_bytes == 2 * GIB + 600 * mib
+    assert unit.streamable
+    assert unit.streaming_bytes == 2 * GIB + 600 * mib
     whole = memory_plan.declared_unit("vae", memory_plan.DEMAND_WHOLE, {"memory_plans": ("resident", "staged"), "memory": {"mib": 512}}, 0)
     assert (whole.total_bytes, whole.block_bytes, whole.plans, whole.streamable) == (512 * mib, (), ("resident", "staged"), False)
 
@@ -191,11 +169,25 @@ def test_declarations_are_checked_on_their_own_and_against_the_files() -> None:
     stack = {"trunk_mib": 10, "blocks": 4, "block_mib": 300, "stack_mib": 900}
     assert problems({"memory_plans": memory_plan.PLAN_LEVELS, "memory": stack}) == []
     assert problems({"memory_plans": ("resident", "staged"), "memory": {"mib": 512}}) == []
-    assert len(problems({"memory_plans": ("staged",), "memory": {"mib": 512}})) == 1
-    assert len(problems({"memory_plans": memory_plan.PLAN_LEVELS, "memory": {"mib": 512}})) == 1
-    assert len(problems({"memory_plans": memory_plan.PLAN_LEVELS, "memory": {**stack, "stack_mib": 1300}})) == 1
-    assert len(problems({})) == 2
+
+    missing_resident = problems({"memory_plans": ("staged",), "memory": {"mib": 512}})
+    assert any("memory_plans" in msg for msg in missing_resident) and len(missing_resident) == 1
+
+    streamed_without_blocks = problems({"memory_plans": memory_plan.PLAN_LEVELS, "memory": {"mib": 512}})
+    assert any("streamed" in msg or "blocks" in msg for msg in streamed_without_blocks) and len(streamed_without_blocks) == 1
+
+    oversized_stack = problems({"memory_plans": memory_plan.PLAN_LEVELS, "memory": {**stack, "stack_mib": 1300}})
+    assert any("stack_mib" in msg for msg in oversized_stack) and len(oversized_stack) == 1
+
+    empty = problems({})
+    assert len(empty) == 2
+
     drift = memory_plan.memory_drift
     assert drift(stack, {"trunk_mib": 10, "blocks": 4, "block_mib": 302, "stack_mib": 905}) == []
-    assert len(drift(stack, {"trunk_mib": 12, "blocks": 5, "block_mib": 300, "stack_mib": 920})) == 3
-    assert len(drift({}, {"mib": 512})) == 1
+    mismatched = drift(stack, {"trunk_mib": 12, "blocks": 5, "block_mib": 300, "stack_mib": 920})
+    assert len(mismatched) == 3
+    assert any("trunk_mib" in msg for msg in mismatched)
+    assert any("blocks" in msg for msg in mismatched)
+    assert any("stack_mib" in msg for msg in mismatched)
+    missing_memory = drift({}, {"mib": 512})
+    assert len(missing_memory) == 1

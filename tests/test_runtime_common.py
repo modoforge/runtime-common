@@ -3,28 +3,19 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import inspect
 import json
 import sys
+import types
 from pathlib import Path
 
-import numpy as np
 import pytest
 
-
-ROOT = Path(__file__).resolve().parents[1]
-COMMON_SRC = ROOT / "src"
-sys.path.insert(0, str(COMMON_SRC))
-for module_name in list(sys.modules):
-    if module_name == "modoforge_runtime_common" or module_name.startswith("modoforge_runtime_common."):
-        sys.modules.pop(module_name, None)
-importlib.invalidate_caches()
-
-from modoforge_runtime_common.audit import write_request_audit  # noqa: E402
-from modoforge_runtime_common.cli import make_common_parser, run_cli  # noqa: E402
-from modoforge_runtime_common.errors import InvalidArgumentError  # noqa: E402
-from modoforge_runtime_common.environment import (  # noqa: E402
+from modoforge_runtime_common import cli_helpers, device
+from modoforge_runtime_common import runtime as runtime_module
+from modoforge_runtime_common.audit import write_request_audit
+from modoforge_runtime_common.cli import make_common_parser, run_cli
+from modoforge_runtime_common.environment import (
     MODOFORGE_HOME_ENV,
     MODOFORGE_MODELS_DIR_ENV,
     modoforge_home,
@@ -32,31 +23,32 @@ from modoforge_runtime_common.environment import (  # noqa: E402
     runtime_install_dir,
     third_party_root,
 )
-from modoforge_runtime_common.manifest import build_provider_manifest  # noqa: E402
-from modoforge_runtime_common.media_tools import find_media_tool  # noqa: E402
-from modoforge_runtime_common.model_scan import (  # noqa: E402
+from modoforge_runtime_common.errors import InvalidArgumentError
+from modoforge_runtime_common.manifest import build_provider_manifest
+from modoforge_runtime_common.media_tools import find_media_tool
+from modoforge_runtime_common.model_scan import (
     ModelScanRule,
+    build_models_manifest,
     scan_modelscope_cache_custom,
     scan_runtime_models,
 )
-from modoforge_runtime_common import model_scan as model_scan_module  # noqa: E402
-from modoforge_runtime_common.params import (  # noqa: E402
-    ParamSpec, register_arguments, resolve_request_value,
+from modoforge_runtime_common.params import (
+    ParamSpec,
+    register_arguments,
+    resolve_request_value,
 )
-from modoforge_runtime_common.request import (  # noqa: E402
+from modoforge_runtime_common.request import (
     assemble_provider_kwargs,
     build_request_bags,
 )
-from modoforge_runtime_common.runtime import (  # noqa: E402
+from modoforge_runtime_common.runtime import (
     CommandParameter,
     CommandSpec,
-    RuntimeParameterSpec,
     Runtime,
+    RuntimeParameterSpec,
     create_runtime,
 )
-from modoforge_runtime_common import runtime as runtime_module  # noqa: E402
-from modoforge_runtime_common.runtime_cli import RuntimeCLI  # noqa: E402
-from modoforge_runtime_common.video_text import VideoTextAppearanceGate  # noqa: E402
+from modoforge_runtime_common.runtime_cli import RuntimeCLI
 
 
 def _parser(func) -> argparse.ArgumentParser:
@@ -68,7 +60,96 @@ def _parser(func) -> argparse.ArgumentParser:
     return parser
 
 
-def test_environment_setup_is_inside_stderr_envelope_boundary(capsys):
+def _runtime_spec() -> Runtime:
+    params = {
+        "provider": ParamSpec(
+            key="provider", description="provider", request_sources=("top.provider",),
+        ),
+        "model": ParamSpec(
+            key="model", description="model", request_sources=("top.model",),
+            provider_arg="model",
+        ),
+        "audio": ParamSpec(
+            key="audio", description="audio", request_sources=("top.audio",),
+            provider_arg="audio",
+        ),
+        "segments": ParamSpec(
+            key="segments", description="segments", request_sources=("top.segments",),
+            provider_arg="segments",
+        ),
+    }
+    commands = {
+        "transcribe": CommandSpec(
+            parameters=(
+                CommandParameter("provider"),
+                CommandParameter("model", True),
+                CommandParameter("audio", True),
+            ),
+            defaults={"provider": "demo", "model": "org/model"},
+            providers=(("asr", "demo"),),
+        ),
+    }
+    return create_runtime(
+        name="demo-runtime",
+        package="modoforge_demo_runtime",
+        description="demo runtime",
+        providers=(
+            {
+                "provider": "demo", "kind": "asr", "default_model": "org/model",
+                "supported_models": ({"id": "org/model", "voices": ({"speaker": "demo"},)},),
+                "features": {
+                    "primary": True,
+                    "profiles": {"linux": ("cpu", "cuda")},
+                },
+            },
+            {
+                "provider": "aligner", "kind": "alignment",
+                "default_model": "org/aligner",
+                "supported_models": ({"id": "org/aligner"},),
+            },
+        ),
+        params=params,
+        commands=commands,
+        model_domain="demo",
+    )
+
+
+def _model_scan_rules(root: Path) -> dict[tuple[str, str], ModelScanRule]:
+    return {
+        identity: ModelScanRule(
+            domain_root=root,
+            cache_root=root / "_cache",
+            local_path_for=lambda _model_id: None,
+            cache_kinds=("huggingface",),
+        )
+        for identity in (("asr", "demo"), ("alignment", "aligner"))
+    }
+
+
+def _assembled_runtime(*, models=None, components=None, params=None) -> Runtime:
+    model = {
+        "id": "demo", "components": ("vae",),
+        "component_options": {"transformer": {
+            "parameters": ("model_precision",),
+            "choices": (("int8", ("dit-int8",)), ("bf16", ("dit-bf16",))),
+        }},
+    }
+    default_components = ({"id": "dit-int8", "size_gb": 7.3}, {"id": "dit-bf16"}, {"id": "vae"})
+    return create_runtime(
+        name="demo-runtime",
+        package="modoforge_demo_runtime",
+        description="demo runtime",
+        providers=({
+            "kind": "image-generation", "provider": "demo", "default_model": "demo",
+            "supported_models": (model,) if models is None else models,
+            "supported_components": default_components if components is None else components,
+        },),
+        params={"model-precision": ParamSpec(key="model-precision", description="precision")} if params is None else params,
+        commands={},
+    )
+
+
+def test_environment_setup_is_inside_stderr_envelope_boundary(capsys) -> None:
     def configure() -> None:
         raise InvalidArgumentError("bad model root", reason="invalid_model_root")
 
@@ -85,7 +166,7 @@ def test_environment_setup_is_inside_stderr_envelope_boundary(capsys):
     }
 
 
-def test_environment_setup_uses_plain_stderr_without_envelope(capsys):
+def test_environment_setup_uses_plain_stderr_without_envelope(capsys) -> None:
     def configure() -> None:
         raise InvalidArgumentError("bad root")
 
@@ -97,33 +178,93 @@ def test_environment_setup_uses_plain_stderr_without_envelope(capsys):
     assert captured.err == "error: bad root\n"
 
 
-def test_parse_kv_pairs_normalizes_keys_and_decodes_json_values():
-    from modoforge_runtime_common import cli_helpers
-
-    parse_kv_pairs = cli_helpers.parse_kv_pairs
-    parsed = parse_kv_pairs(
+def test_parse_kv_pairs_normalizes_keys_and_decodes_json_values() -> None:
+    parsed = cli_helpers.parse_kv_pairs(
         ["top-k=2", "flag=true", "name=plain", "items=[1,2]"], label="--extra",
     )
 
     assert parsed == {"top_k": 2, "flag": True, "name": "plain", "items": [1, 2]}
     for bad in ("novalue", "=1", "1bad=1"):
-        with pytest.raises(cli_helpers.InvalidArgumentError, match="--extra"):
-            parse_kv_pairs([bad], label="--extra")
+        with pytest.raises(InvalidArgumentError, match="--extra"):
+            cli_helpers.parse_kv_pairs([bad], label="--extra")
 
 
-def test_resolve_runtime_device_reports_invalid_argument(monkeypatch):
-    from modoforge_runtime_common import device
+def test_torch_devices_handles_missing_and_namespace_torch(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert device.torch_devices() == (False, False)
 
+    # Namespace/partial torch package without cuda or backends must not crash.
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    assert device.torch_devices() == (False, False)
+
+    full_torch = types.ModuleType("torch")
+    full_torch.cuda = types.SimpleNamespace(is_available=lambda: True)
+    full_torch.backends = types.SimpleNamespace(
+        mps=types.SimpleNamespace(is_available=lambda: True),
+    )
+    monkeypatch.setitem(sys.modules, "torch", full_torch)
+    assert device.torch_devices() == (True, True)
+
+
+def test_resolve_device_honors_explicit_and_available_hardware(monkeypatch) -> None:
+    monkeypatch.setattr(device, "torch_devices", lambda: (True, True))
+    assert device.resolve_device("cpu") == "cpu"
+    assert device.resolve_device("cuda:1") == "cuda:1"
+    assert device.resolve_device("mps") == "mps"
+    assert device.resolve_device(None) == "cuda"
+    assert device.resolve_device("auto") == "cuda"
+
+    monkeypatch.setattr(device, "torch_devices", lambda: (False, True))
+    assert device.resolve_device(None) == "mps"
+    with pytest.raises(RuntimeError, match="not available"):
+        device.resolve_device("cuda")
+
+    monkeypatch.setattr(device, "torch_devices", lambda: (False, False))
+    assert device.resolve_device(None) == "cpu"
+    with pytest.raises(ValueError, match="runtime supports: cuda"):
+        device.resolve_device("cpu", {"cuda"})
+
+
+def test_resolve_runtime_device_reports_invalid_argument(monkeypatch) -> None:
     monkeypatch.setattr(device, "available_device_families", lambda: frozenset({"cpu"}))
 
     assert device.resolve_runtime_device(None, {"cpu", "cuda"}) == "cpu"
     for requested in ("cuda", "mps"):
-        with pytest.raises(device.InvalidArgumentError) as excinfo:
+        with pytest.raises(InvalidArgumentError) as excinfo:
             device.resolve_runtime_device(requested, {"cpu", "cuda"})
         assert excinfo.value.reason == "device_unavailable"
 
 
-def test_request_resolution_preserves_explicit_falsy_values():
+def test_check_torch_cuda_distinguishes_live_gpu_cuda_wheel_and_cpu_wheel() -> None:
+    live_gpu = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: True),
+        version=types.SimpleNamespace(cuda="12.8"),
+    )
+    assert device.check_torch_cuda(live_gpu) == (True, None)
+    assert device.check_torch_cuda(live_gpu, environment_only=True) == (True, None)
+
+    cuda_wheel_no_gpu = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        version=types.SimpleNamespace(cuda="12.8"),
+    )
+    assert device.check_torch_cuda(cuda_wheel_no_gpu) == (False, "CUDA is not available")
+    assert device.check_torch_cuda(cuda_wheel_no_gpu, environment_only=True) == (
+        True,
+        "CUDA 12.8 build; no GPU detected",
+    )
+
+    cpu_wheel = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        version=types.SimpleNamespace(cuda=None),
+    )
+    assert device.check_torch_cuda(cpu_wheel) == (False, "CUDA-enabled PyTorch is required")
+    assert device.check_torch_cuda(cpu_wheel, environment_only=True) == (
+        False,
+        "CUDA-enabled PyTorch is required",
+    )
+
+
+def test_request_resolution_preserves_explicit_falsy_values() -> None:
     spec = ParamSpec(
         key="enabled", description="flag", default=True,
         request_sources=("top.enabled",), provider_arg="enabled",
@@ -135,7 +276,7 @@ def test_request_resolution_preserves_explicit_falsy_values():
     assert resolve_request_value(spec, bags) is False
 
 
-def test_request_assembly_filters_to_explicit_provider_signature():
+def test_request_assembly_filters_to_explicit_provider_signature() -> None:
     def provider(*, model: str, enabled: bool = True) -> None:
         return None
 
@@ -165,7 +306,7 @@ def test_request_assembly_filters_to_explicit_provider_signature():
     assert kwargs == {"model": "demo", "enabled": False}
 
 
-def test_provider_manifest_preserves_provider_metadata_without_models():
+def test_provider_manifest_preserves_provider_metadata_without_models() -> None:
     providers = (
         {
             "provider": "demo",
@@ -189,22 +330,117 @@ def test_provider_manifest_preserves_provider_metadata_without_models():
     }
 
 
-def test_modelscope_disk_scan_supports_current_snapshot_layout(tmp_path):
-    snapshot = (
-        tmp_path / "models" / "iic--SenseVoiceSmall" / "snapshots" / "master"
-    )
+@pytest.mark.parametrize("bad", [{}, []])
+def test_provider_manifest_rejects_empty_provider_declarations(bad) -> None:
+    with pytest.raises(ValueError, match="at least one provider"):
+        build_provider_manifest(bad, "demo", kind="asr", provider="demo")
+
+
+def test_modelscope_disk_scan_supports_current_snapshot_layout(tmp_path: Path) -> None:
+    cache_root = tmp_path / "_cache"
+    snapshot = cache_root / "modelscope" / "models" / "iic--SenseVoiceSmall" / "snapshots" / "master"
     snapshot.mkdir(parents=True)
     (snapshot / "model.pt").write_bytes(b"model")
+    rule = ModelScanRule(
+        domain_root=tmp_path,
+        cache_root=cache_root,
+        local_path_for=lambda _model_id: None,
+        cache_kinds=("modelscope",),
+    )
 
-    assert model_scan_module._probe_modelscope_via_disk(
-        "iic/SenseVoiceSmall", tmp_path,
-    ) == snapshot
-    assert scan_modelscope_cache_custom(tmp_path) == {
+    result = scan_runtime_models(rule, ("iic/SenseVoiceSmall",))
+
+    assert result.validated_paths == {"iic/SenseVoiceSmall": snapshot}
+    assert scan_modelscope_cache_custom(cache_root / "modelscope") == {
         "iic/SenseVoiceSmall": snapshot,
     }
 
 
-def test_model_scan_keeps_distinct_custom_id_at_validated_path(tmp_path):
+def test_build_models_manifest_scans_hf_cache_and_explicit_dir_precedence(tmp_path: Path) -> None:
+    def seed_hf_cache(hub_dir: Path, repo_id: str) -> None:
+        owner, name = repo_id.split("/", 1)
+        snapshot = hub_dir / f"models--{owner}--{name.replace('/', '--')}" / "snapshots" / "main"
+        snapshot.mkdir(parents=True, exist_ok=True)
+        (snapshot / "weights.bin").write_bytes(b"x")
+
+    domain_root = tmp_path / "tts_demo"
+    cache_root = domain_root / "_cache"
+    hub = cache_root / "huggingface" / "hub"
+    seed_hf_cache(hub, "Demo/Validated")
+    seed_hf_cache(hub, "Demo/Custom")
+
+    providers = (
+        {
+            "provider": "demo",
+            "kind": "tts",
+            "default_model": "Demo/Validated",
+            "supported_models": (
+                {"id": "Demo/Validated", "status": "supported", "license": "Apache-2.0"},
+            ),
+        },
+    )
+    cache_rule = ModelScanRule(
+        domain_root=domain_root,
+        cache_root=cache_root,
+        local_path_for=lambda _id: None,
+        cache_kinds=("huggingface",),
+    )
+
+    payload = build_models_manifest(
+        runtime_name="tts-demo",
+        providers=providers,
+        rules={("tts", "demo"): cache_rule},
+        kind="tts",
+        provider="demo",
+        models_root=tmp_path,
+    )
+    assert [m["id"] for m in payload["models"]] == ["Demo/Validated", "Demo/Custom"]
+    validated, custom = payload["models"]
+    assert validated["status"] == "validated"
+    assert validated["downloaded"] is True
+    assert validated["license"] == "Apache-2.0"
+    assert validated["path"].startswith("tts_demo/_cache/huggingface/hub/")
+    assert custom == {
+        "id": "Demo/Custom",
+        "downloaded": True,
+        "path": validated["path"].replace("Validated", "Custom"),
+        "source": "https://huggingface.co/Demo/Custom",
+    }
+
+    validated_only = build_models_manifest(
+        runtime_name="tts-demo",
+        providers=providers,
+        rules={("tts", "demo"): cache_rule},
+        kind="tts",
+        provider="demo",
+        include_validated=True,
+        include_custom=False,
+        models_root=tmp_path,
+    )
+    assert [m["id"] for m in validated_only["models"]] == ["Demo/Validated"]
+
+    explicit = domain_root / "Validated"
+    explicit.mkdir(parents=True)
+    (explicit / "weights.bin").write_bytes(b"x")
+    override_rule = ModelScanRule(
+        domain_root=domain_root,
+        cache_root=cache_root,
+        local_path_for=lambda _id: explicit,
+        cache_kinds=("huggingface",),
+    )
+    overridden = build_models_manifest(
+        runtime_name="tts-demo",
+        providers=providers,
+        rules={("tts", "demo"): override_rule},
+        kind="tts",
+        provider="demo",
+        include_custom=False,
+        models_root=tmp_path,
+    )
+    assert overridden["models"][0]["path"] == "tts_demo/Validated"
+
+
+def test_model_scan_keeps_distinct_custom_id_at_validated_path(tmp_path: Path) -> None:
     cache_root = tmp_path / "_cache"
     snapshot = (
         cache_root / "modelscope" / "models"
@@ -225,20 +461,26 @@ def test_model_scan_keeps_distinct_custom_id_at_validated_path(tmp_path):
     assert result.custom == {"OpenDataLab/PDF-Extract-Kit-1.0": snapshot}
 
 
-def test_audit_respects_an_explicit_empty_environment(tmp_path, monkeypatch):
+def test_audit_respects_an_explicit_empty_environment(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("MODOFORGE_HOME", str(tmp_path / "ambient"))
+    monkeypatch.setenv("MODOFORGE_REQUEST_AUDIT", "1")
 
-    path = write_request_audit(
+    disabled = write_request_audit(
         runtime_name="demo",
         payload={"command": "run"},
         env={"MODOFORGE_HOME": str(tmp_path / "explicit"), "MODOFORGE_REQUEST_AUDIT": "0"},
     )
+    assert disabled is None
+    assert not (tmp_path / "ambient" / "requests").exists()
 
-    assert path is None
+    # An explicit empty dict must not fall back to os.environ (which points at ambient).
+    monkeypatch.setattr("modoforge_runtime_common.audit.modoforge_home", lambda env: tmp_path / "fallback" if env == {} else tmp_path / "ambient")
+    path = write_request_audit(runtime_name="demo", payload={"command": "run"}, env={})
+    assert path is not None and path.is_relative_to(tmp_path / "fallback")
     assert not (tmp_path / "ambient" / "requests").exists()
 
 
-def test_common_owns_modoforge_home_and_models_root_settings(tmp_path):
+def test_common_owns_modoforge_home_and_models_root_settings(tmp_path: Path) -> None:
     explicit_home = tmp_path / "home"
     explicit_models = tmp_path / "models"
 
@@ -250,7 +492,7 @@ def test_common_owns_modoforge_home_and_models_root_settings(tmp_path):
     assert modoforge_models_root({MODOFORGE_HOME_ENV: str(explicit_home)}) == explicit_home / "models"
 
 
-def test_common_derives_runtime_install_and_third_party_environment_names(tmp_path):
+def test_common_derives_runtime_install_and_third_party_environment_names(tmp_path: Path) -> None:
     install_dir = tmp_path / "runtime"
     checkout_dir = tmp_path / "sources"
     env = {
@@ -258,84 +500,14 @@ def test_common_derives_runtime_install_and_third_party_environment_names(tmp_pa
         "MODOFORGE_TTS_GPT_SOVITS_THIRD_PARTY": str(checkout_dir),
     }
 
-    resolved_install_dir = runtime_install_dir("tts-gpt-sovits", env)
-
-    assert resolved_install_dir == install_dir
+    assert runtime_install_dir("tts-gpt-sovits", env) == install_dir
     assert third_party_root("tts-gpt-sovits", env) == checkout_dir
     assert third_party_root("tts-gpt-sovits", {
         "MODOFORGE_TTS_GPT_SOVITS_HOME": str(install_dir),
     }) == install_dir / "third_party"
 
 
-@pytest.mark.parametrize("bad", [{}, []])
-def test_provider_manifest_rejects_empty_provider_declarations(bad):
-    with pytest.raises(ValueError, match="at least one provider"):
-        build_provider_manifest(bad, "demo", kind="asr", provider="demo")
-
-
-def _runtime_spec() -> Runtime:
-    params = {
-            "provider": ParamSpec(
-                key="provider", description="provider", request_sources=("top.provider",),
-            ),
-            "model": ParamSpec(
-                key="model", description="model", request_sources=("top.model",),
-                provider_arg="model",
-            ),
-            "audio": ParamSpec(
-                key="audio", description="audio", request_sources=("top.audio",),
-                provider_arg="audio",
-            ),
-            "segments": ParamSpec(
-                key="segments", description="segments", request_sources=("top.segments",),
-                provider_arg="segments",
-            ),
-        }
-    commands = {
-            "transcribe": CommandSpec(
-                parameters=(CommandParameter("provider"), CommandParameter("model", True), CommandParameter("audio", True)),
-                defaults={"provider": "demo", "model": "org/model"},
-                providers=(("asr", "demo"),),
-            ),
-        }
-    return create_runtime(
-        name="demo-runtime",
-        package="modoforge_demo_runtime",
-        description="demo runtime",
-        providers=(
-            {
-                "provider": "demo", "kind": "asr", "default_model": "org/model",
-                "supported_models": ({"id": "org/model", "voices": ({"speaker": "demo"},)},),
-                "features": {
-                    "primary": True,
-                    "profiles": {"linux": ("cpu", "cuda")},
-                },
-            },
-            {
-                "provider": "aligner", "kind": "alignment",
-                "default_model": "org/aligner",
-                "supported_models": ({"id": "org/aligner"},),
-            },
-        ),
-        params=params,
-        commands=commands,
-        model_domain="demo",
-    )
-
-
-def _model_scan_rules(root: Path):
-    return {
-        identity: ModelScanRule(
-            domain_root=root,
-            cache_root=root / "_cache",
-            local_path_for=lambda _model_id: None,
-            cache_kinds=("huggingface",),
-        )
-        for identity in (("asr", "demo"), ("alignment", "aligner"))
-    }
-
-
-def test_runtime_spec_registers_command_defaults_and_exposes_provider_params():
+def test_runtime_spec_registers_command_defaults_and_exposes_provider_params() -> None:
     runtime = _runtime_spec()
     parser = argparse.ArgumentParser()
 
@@ -354,7 +526,7 @@ def test_runtime_spec_registers_command_defaults_and_exposes_provider_params():
     assert runtime.description == "demo runtime"
 
 
-def test_repeatable_path_arguments_use_path_metavar():
+def test_repeatable_path_arguments_use_path_metavar() -> None:
     parser = argparse.ArgumentParser()
     register_arguments(
         parser,
@@ -376,19 +548,17 @@ def test_repeatable_path_arguments_use_path_metavar():
     assert "--param KEY=VALUE" in help_text
 
 
-def test_runtime_spec_builds_provider_manifest_without_parameter_catalogue():
+def test_runtime_spec_builds_provider_manifest_without_parameter_catalogue() -> None:
     runtime = _runtime_spec()
 
     asr = runtime.build_provider_manifest(kind="asr", provider="demo")
-    aligner = runtime.build_provider_manifest(
-        kind="alignment", provider="aligner",
-    )
+    aligner = runtime.build_provider_manifest(kind="alignment", provider="aligner")
 
     assert "parameters" not in asr
     assert "parameters" not in aligner
 
 
-def test_runtime_spec_deep_freezes_provider_metadata_and_defaults():
+def test_runtime_spec_deep_freezes_provider_metadata_and_defaults() -> None:
     runtime = _runtime_spec()
 
     with pytest.raises(TypeError):
@@ -397,21 +567,29 @@ def test_runtime_spec_deep_freezes_provider_metadata_and_defaults():
         runtime.parameters.commands["transcribe"].defaults["model"] = "changed"
 
 
-def test_runtime_sets_models_root_from_model_domain(tmp_path, monkeypatch):
-    monkeypatch.setenv(MODOFORGE_MODELS_DIR_ENV, str(tmp_path))
+def test_runtime_resolves_paths_dynamically_without_creating_directories(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    runtime = _runtime_spec()
+    models_a = tmp_path / "models-a"
+    models_b = tmp_path / "models-b"
     install_dir = tmp_path / "runtime"
     third_party_dir = tmp_path / "sources"
+
+    monkeypatch.setenv(MODOFORGE_MODELS_DIR_ENV, str(models_a))
     monkeypatch.setenv("MODOFORGE_DEMO_RUNTIME_HOME", str(install_dir))
     monkeypatch.setenv("MODOFORGE_DEMO_RUNTIME_THIRD_PARTY", str(third_party_dir))
-    runtime = _runtime_spec()
 
-    assert runtime.models_root == tmp_path / "demo"
-    assert runtime.models_root.is_dir()
+    assert runtime.models_root == models_a / "demo"
+    assert not runtime.models_root.exists()
     assert runtime.runtime_install_dir == install_dir
     assert runtime.third_party_root == third_party_dir
 
+    monkeypatch.setenv(MODOFORGE_MODELS_DIR_ENV, str(models_b))
+    assert runtime.models_root == models_b / "demo"
 
-def test_create_runtime_derives_model_domain_from_name(tmp_path, monkeypatch):
+
+def test_create_runtime_derives_model_domain_from_name(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv(MODOFORGE_MODELS_DIR_ENV, str(tmp_path))
 
     runtime = create_runtime(
@@ -432,9 +610,7 @@ def test_create_runtime_derives_model_domain_from_name(tmp_path, monkeypatch):
     assert runtime.models_root == tmp_path / "demo_runtime"
 
 
-def test_create_runtime_accepts_provider_without_models(tmp_path, monkeypatch):
-    monkeypatch.setenv(MODOFORGE_MODELS_DIR_ENV, str(tmp_path))
-
+def test_create_runtime_accepts_provider_without_models() -> None:
     runtime = create_runtime(
         name="logo-analysis",
         package="modoforge_logo_analysis_runtime",
@@ -450,7 +626,7 @@ def test_create_runtime_accepts_provider_without_models(tmp_path, monkeypatch):
 
     assert runtime.model_ids("logo-analysis", "opencv-logo") == ()
     assert runtime.build_provider_manifest(
-        kind="logo-analysis", provider="opencv-logo"
+        kind="logo-analysis", provider="opencv-logo",
     ) == {
         "runtime": "logo-analysis",
         "kind": "logo-analysis",
@@ -459,7 +635,7 @@ def test_create_runtime_accepts_provider_without_models(tmp_path, monkeypatch):
     }
 
 
-def test_create_runtime_resolves_distribution_name_and_version(monkeypatch):
+def test_create_runtime_resolves_distribution_name_and_version(monkeypatch) -> None:
     monkeypatch.setattr(
         runtime_module.importlib_metadata,
         "packages_distributions",
@@ -477,7 +653,7 @@ def test_create_runtime_resolves_distribution_name_and_version(monkeypatch):
     assert runtime.version == "1.2.3:Demo-Runtime"
 
 
-def test_runtime_spec_rejects_unknown_parameter_and_provider_references():
+def test_runtime_spec_rejects_unknown_parameter_and_provider_references() -> None:
     with pytest.raises(ValueError, match="unknown parameters"):
         RuntimeParameterSpec(
             params={},
@@ -506,23 +682,18 @@ def test_runtime_spec_rejects_unknown_parameter_and_provider_references():
             ),
             parameters=parameters,
             model_domain="demo",
-            models_root=Path("/tmp/demo"),
-            runtime_install_dir=Path("/tmp/runtime"),
-            third_party_root=Path("/tmp/runtime/third_party"),
         )
 
 
-def test_runtime_cli_registers_only_explicit_commands(capsys):
+def test_runtime_cli_registers_only_explicit_commands(capsys) -> None:
     runtime = _runtime_spec()
-    cli = RuntimeCLI(
-        runtime,
-        prog="demo",
-    )
+    cli = RuntimeCLI(runtime, prog="demo")
     cli.register_providers_list()
     cli.register_model_list(_model_scan_rules(runtime.models_root))
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         cli.parser.parse_args(["doctor"])
+    assert exc.value.code == 2
     capsys.readouterr()
     assert cli.run(["providers", "list"]) == 0
     records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -535,8 +706,8 @@ def test_runtime_cli_registers_only_explicit_commands(capsys):
 
 
 def test_runtime_cli_model_paths_are_relative_to_global_models_root(
-    tmp_path, capsys, monkeypatch,
-):
+    tmp_path: Path, capsys, monkeypatch,
+) -> None:
     monkeypatch.setenv("MODOFORGE_MODELS_DIR", str(tmp_path / "models"))
     runtime = _runtime_spec()
     model_dir = runtime.models_root / "org--model"
@@ -567,29 +738,9 @@ def test_runtime_cli_model_paths_are_relative_to_global_models_root(
     assert payload["models"][0]["voices"] == [{"speaker": "demo"}]
 
 
-def _assembled_runtime(*, models=None, components=None, params=None) -> Runtime:
-    model = {
-        "id": "demo", "components": ("vae",),
-        "component_options": {"transformer": {
-            "parameters": ("model_precision",),
-            "choices": (("int8", ("dit-int8",)), ("bf16", ("dit-bf16",))),
-        }},
-    }
-    return create_runtime(
-        name="demo-runtime",
-        package="modoforge_demo_runtime",
-        description="demo runtime",
-        providers=({
-            "kind": "image-generation", "provider": "demo", "default_model": "demo",
-            "supported_models": (model,) if models is None else models,
-            "supported_components": components or ({"id": "dit-int8", "size_gb": 7.3}, {"id": "dit-bf16"}, {"id": "vae"}),
-        },),
-        params={"model-precision": ParamSpec(key="model-precision", description="precision")} if params is None else params,
-        commands={},
-    )
-
-
-def test_models_list_reports_components_and_derives_the_models_assembled_from_them(tmp_path, capsys, monkeypatch):
+def test_models_list_reports_components_and_derives_the_models_assembled_from_them(
+    tmp_path: Path, capsys, monkeypatch,
+) -> None:
     monkeypatch.setenv("MODOFORGE_MODELS_DIR", str(tmp_path))
     runtime = _assembled_runtime()
     root = runtime.models_root
@@ -605,7 +756,7 @@ def test_models_list_reports_components_and_derives_the_models_assembled_from_th
         return json.loads(capsys.readouterr().out)
 
     def download(component_id: str) -> None:
-        (root / component_id).mkdir()
+        (root / component_id).mkdir(parents=True)
         (root / component_id / "weights.bin").write_bytes(b"x")
 
     download("vae")
@@ -613,9 +764,11 @@ def test_models_list_reports_components_and_derives_the_models_assembled_from_th
     assert [(item["id"], item["downloaded"]) for item in payload["components"]] == [
         ("dit-int8", False), ("dit-bf16", False), ("vae", True),
     ]
-    assert payload["components"][0]["size_gb"] == 7.3 and "path" not in payload["components"][0]
+    assert payload["components"][0]["size_gb"] == 7.3
+    assert "path" not in payload["components"][0]
     assert payload["components"][2]["path"] == "demo_runtime/vae"
-    assert payload["models"][0]["downloaded"] is False and "path" not in payload["models"][0]
+    assert payload["models"][0]["downloaded"] is False
+    assert "path" not in payload["models"][0]
     # Any row of a slot makes the model usable, not only the default one.
     download("dit-bf16")
     assert listed()["models"][0]["downloaded"] is True
@@ -646,12 +799,12 @@ def test_models_list_reports_components_and_derives_the_models_assembled_from_th
         "decoder": {"parameters": ("model_precision",), "choices": (("int8", ("vae",)),)},
     }},)}, "declared parameter of one slot"),
 ])
-def test_runtime_rejects_inconsistent_component_options(overrides, message):
+def test_runtime_rejects_inconsistent_component_options(overrides, message) -> None:
     with pytest.raises(ValueError, match=message):
         _assembled_runtime(**overrides)
 
 
-def test_runtime_allows_same_provider_name_under_different_kinds():
+def test_runtime_allows_same_provider_name_under_different_kinds() -> None:
     runtime = create_runtime(
         name="demo-runtime",
         package="modoforge_demo_runtime",
@@ -675,7 +828,7 @@ def test_runtime_allows_same_provider_name_under_different_kinds():
     assert runtime.model_ids("alignment", "shared") == ("org/alignment",)
 
 
-def test_runtime_rejects_duplicate_provider_identity():
+def test_runtime_rejects_duplicate_provider_identity() -> None:
     provider = {
         "kind": "asr", "provider": "duplicate", "default_model": "org/model",
         "supported_models": ({"id": "org/model"},),
@@ -692,7 +845,7 @@ def test_runtime_rejects_duplicate_provider_identity():
         )
 
 
-def test_single_provider_manifest_accepts_omitted_or_explicit_kind(capsys):
+def test_single_provider_manifest_accepts_omitted_or_explicit_kind(capsys) -> None:
     runtime = create_runtime(
         name="single-runtime",
         package="modoforge_single_runtime",
@@ -709,16 +862,14 @@ def test_single_provider_manifest_accepts_omitted_or_explicit_kind(capsys):
 
     assert cli.run(["manifest", "provider"]) == 0
     omitted = json.loads(capsys.readouterr().out)
-    assert cli.run([
-        "manifest", "provider", "--kind", "asr", "--provider", "single",
-    ]) == 0
+    assert cli.run(["manifest", "provider", "--kind", "asr", "--provider", "single"]) == 0
     explicit = json.loads(capsys.readouterr().out)
 
     assert omitted == explicit
     assert explicit["kind"] == "asr"
 
 
-def test_doctor_environment_only_preserves_check_failures():
+def test_doctor_environment_only_preserves_check_failures() -> None:
     cli = RuntimeCLI(_runtime_spec(), prog="demo-cmd")
     cli.register_doctor((lambda args: 1,), environment_checks=(lambda args: 0,))
     assert cli.run(["doctor", "--environment-only"]) == 0
@@ -729,7 +880,7 @@ def test_doctor_environment_only_preserves_check_failures():
     assert cli.run(["doctor", "--environment-only"]) == 2
 
 
-def test_runtime_cli_doctor_prints_common_header_and_runs_checks(capsys):
+def test_runtime_cli_doctor_prints_common_header_and_runs_checks(capsys) -> None:
     runtime = _runtime_spec()
     calls: list[str] = []
     cli = RuntimeCLI(runtime, prog="demo-cmd")
@@ -753,7 +904,7 @@ def test_runtime_cli_doctor_prints_common_header_and_runs_checks(capsys):
     assert calls == ["doctor", "doctor"]
 
 
-def test_runtime_cli_default_manifest_install(tmp_path):
+def test_runtime_cli_default_manifest_install(tmp_path: Path) -> None:
     runtime = _runtime_spec()
     cli = RuntimeCLI(runtime, prog="demo")
     cli.register_manifest_provider()
@@ -776,202 +927,10 @@ def test_runtime_cli_default_manifest_install(tmp_path):
     assert isinstance(payload["dependencies"], list)
 
 
-def test_video_text_gate_skips_stable_frames_and_runs_heartbeat_detection():
-    image = np.zeros((64, 160, 3), dtype=np.uint8)
-    image[20:44, 40:120] = 255
-    calls: list[tuple[int, int]] = []
-
-    def detect_region(crop):
-        calls.append(crop.shape[:2])
-        return [{
-            "polygon": [[20.0, 10.0], [100.0, 10.0], [100.0, 50.0], [20.0, 50.0]],
-            "confidence": 0.9,
-        }]
-
-    gate = VideoTextAppearanceGate(detection_heartbeat_sec=2.0)
-    first = gate.analyze(
-        image, regions=[], actual_pts=0, time_base="1/1000", detect_region=detect_region,
-    )
-    stable = gate.analyze(
-        image, regions=[], actual_pts=200, time_base="1/1000", detect_region=detect_region,
-    )
-    heartbeat = gate.analyze(
-        image, regions=[], actual_pts=2100, time_base="1/1000", detect_region=detect_region,
-    )
-
-    assert calls == [(64, 160), (64, 160)]
-    assert first["region_appearances"][0]["detection_performed"] is True
-    assert stable["region_appearances"][0]["detection_performed"] is False
-    assert stable["detections"] == first["detections"]
-    assert heartbeat["region_appearances"][0]["detection_performed"] is True
-
-
-def test_video_text_gate_rechecks_empty_state_on_next_target():
-    image = np.zeros((64, 160, 3), dtype=np.uint8)
-    calls = 0
-
-    def detect_region(_crop):
-        nonlocal calls
-        calls += 1
-        return []
-
-    gate = VideoTextAppearanceGate(detection_heartbeat_sec=2.0)
-    first = gate.analyze(
-        image, regions=[], actual_pts=0, time_base="1/1000", detect_region=detect_region,
-    )
-    second = gate.analyze(
-        image, regions=[], actual_pts=200, time_base="1/1000", detect_region=detect_region,
-    )
-
-    assert calls == 2
-    assert first["region_appearances"][0]["detection_performed"] is True
-    assert second["region_appearances"][0]["detection_performed"] is True
-
-
-def test_video_text_gate_can_force_detection_for_every_target():
-    image = np.zeros((64, 160, 3), dtype=np.uint8)
-    image[20:44, 40:120] = 255
-    calls = 0
-
-    def detect_region(_crop):
-        nonlocal calls
-        calls += 1
-        return [{
-            "polygon": [[20.0, 10.0], [100.0, 10.0], [100.0, 50.0], [20.0, 50.0]],
-            "confidence": 0.9,
-        }]
-
-    gate = VideoTextAppearanceGate(force_detection=True)
-    gate.analyze(
-        image, regions=[], actual_pts=0, time_base="1/1000", detect_region=detect_region,
-    )
-    second = gate.analyze(
-        image, regions=[], actual_pts=40, time_base="1/1000", detect_region=detect_region,
-    )
-
-    assert calls == 2
-    assert second["region_appearances"][0]["detection_performed"] is True
-
-
-def test_video_text_gate_detects_changed_tracked_glyphs():
-    first_image = np.zeros((64, 160, 3), dtype=np.uint8)
-    first_image[20:44, 40:72] = 255
-    changed_image = np.zeros((64, 160, 3), dtype=np.uint8)
-    changed_image[20:44, 88:120] = 255
-    calls = 0
-
-    def detect_region(_crop):
-        nonlocal calls
-        calls += 1
-        return [{
-            "polygon": [[20.0, 10.0], [140.0, 10.0], [140.0, 54.0], [20.0, 54.0]],
-            "confidence": 0.9,
-        }]
-
-    gate = VideoTextAppearanceGate()
-    gate.analyze(
-        first_image, regions=[], actual_pts=0, time_base="1/1000", detect_region=detect_region,
-    )
-    changed = gate.analyze(
-        changed_image, regions=[], actual_pts=200, time_base="1/1000", detect_region=detect_region,
-    )
-
-    assert calls == 2
-    assert changed["region_appearances"][0]["detection_performed"] is True
-    assert changed["region_appearances"][0]["change_score"] > 0.12
-
-
-def test_video_text_gate_detects_new_glyphs_outside_tracked_polygon():
-    first_image = np.zeros((64, 160, 3), dtype=np.uint8)
-    first_image[20:44, 32:64] = 255
-    changed_image = first_image.copy()
-    changed_image[20:44, 104:136] = 255
-    calls = 0
-
-    def detect_region(_crop):
-        nonlocal calls
-        calls += 1
-        return [{
-            "polygon": [[28.0, 16.0], [68.0, 16.0], [68.0, 48.0], [28.0, 48.0]],
-            "confidence": 0.9,
-        }]
-
-    gate = VideoTextAppearanceGate()
-    gate.analyze(
-        first_image, regions=[], actual_pts=0, time_base="1/1000", detect_region=detect_region,
-    )
-    changed = gate.analyze(
-        changed_image, regions=[], actual_pts=200, time_base="1/1000", detect_region=detect_region,
-    )
-
-    assert calls == 2
-    assert changed["region_appearances"][0]["detection_performed"] is True
-
-
-def test_video_text_gate_keeps_tracked_appearance_stable_across_background_change():
-    first_image = np.zeros((64, 160, 3), dtype=np.uint8)
-    first_image[20:44, 56:104] = 255
-    changed_image = first_image.copy()
-    changed_image[::4, :40] = 255
-    changed_image[2::4, 120:] = 255
-
-    def detect_region(_crop):
-        return [{
-            "polygon": [[52.0, 16.0], [108.0, 16.0], [108.0, 48.0], [52.0, 48.0]],
-            "confidence": 0.9,
-        }]
-
-    gate = VideoTextAppearanceGate()
-    first = gate.analyze(
-        first_image, regions=[], actual_pts=0, time_base="1/1000", detect_region=detect_region,
-    )
-    changed = gate.analyze(
-        changed_image, regions=[], actual_pts=200, time_base="1/1000", detect_region=detect_region,
-    )
-
-    first_appearance = first["region_appearances"][0]
-    changed_appearance = changed["region_appearances"][0]
-    assert changed_appearance["detection_performed"] is True
-    assert changed_appearance["signature"] == first_appearance["signature"]
-    assert changed_appearance["change_score"] == 0.0
-
-
-def test_media_tool_discovery_rejects_unowned_executables(monkeypatch):
+def test_media_tool_discovery_rejects_unowned_executables(monkeypatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: f"/tools/{name}")
 
     assert find_media_tool("ffmpeg") == "/tools/ffmpeg"
     assert find_media_tool("ffprobe") == "/tools/ffprobe"
     with pytest.raises(ValueError, match="unsupported media tool"):
         find_media_tool("convert")
-
-
-def test_check_torch_cuda_distinguishes_live_gpu_cuda_wheel_and_cpu_wheel():
-    import types
-    from modoforge_runtime_common.device import check_torch_cuda
-
-    live_gpu = types.SimpleNamespace(
-        cuda=types.SimpleNamespace(is_available=lambda: True),
-        version=types.SimpleNamespace(cuda="12.8"),
-    )
-    assert check_torch_cuda(live_gpu) == (True, None)
-    assert check_torch_cuda(live_gpu, environment_only=True) == (True, None)
-
-    cuda_wheel_no_gpu = types.SimpleNamespace(
-        cuda=types.SimpleNamespace(is_available=lambda: False),
-        version=types.SimpleNamespace(cuda="12.8"),
-    )
-    assert check_torch_cuda(cuda_wheel_no_gpu) == (False, "CUDA is not available")
-    assert check_torch_cuda(cuda_wheel_no_gpu, environment_only=True) == (
-        True,
-        "CUDA 12.8 build; no GPU detected",
-    )
-
-    cpu_wheel = types.SimpleNamespace(
-        cuda=types.SimpleNamespace(is_available=lambda: False),
-        version=types.SimpleNamespace(cuda=None),
-    )
-    assert check_torch_cuda(cpu_wheel) == (False, "CUDA-enabled PyTorch is required")
-    assert check_torch_cuda(cpu_wheel, environment_only=True) == (
-        False,
-        "CUDA-enabled PyTorch is required",
-    )

@@ -19,7 +19,9 @@ if __name__ == "__main__":
 
 from runtime_config import NAME, host_platform, read_config, select_profile  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "install/deps"))
+_DEPS_DIR = str(Path(__file__).resolve().parent / "install/deps")
+if _DEPS_DIR not in sys.path:
+    sys.path.insert(0, _DEPS_DIR)
 from extract_deps import extract_metadata, write_deps_dir  # noqa: E402
 
 

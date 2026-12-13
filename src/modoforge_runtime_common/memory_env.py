@@ -133,7 +133,8 @@ def check_memory(_args: argparse.Namespace) -> int:
     except ImportError:
         print("memory: torch unavailable")
         return 0
-    if not torch.cuda.is_available():
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or not cuda.is_available():
         print("memory: no CUDA device")
         return 0
     environment = probe_memory("cuda")
@@ -155,7 +156,8 @@ def check_plan_requirements(label: str, requirements: Mapping[str, Mapping[str, 
     try:
         import torch
 
-        environment = probe_memory("cuda") if torch.cuda.is_available() else None
+        cuda = getattr(torch, "cuda", None)
+        environment = probe_memory("cuda") if cuda is not None and cuda.is_available() else None
     except ImportError:
         environment = None
     for level, need in requirements.items():

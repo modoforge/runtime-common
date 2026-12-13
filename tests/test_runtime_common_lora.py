@@ -3,25 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import struct
-import sys
 from pathlib import Path
 
 import pytest
 
-
-ROOT = Path(__file__).resolve().parents[1]
-COMMON_SRC = ROOT / "src"
-sys.path.insert(0, str(COMMON_SRC))
-for module_name in list(sys.modules):
-    if module_name == "modoforge_runtime_common" or module_name.startswith("modoforge_runtime_common."):
-        sys.modules.pop(module_name, None)
-importlib.invalidate_caches()
-
-from modoforge_runtime_common.errors import InvalidArgumentError, ProviderExecutionError  # noqa: E402
-from modoforge_runtime_common.lora import (  # noqa: E402
+from modoforge_runtime_common.errors import InvalidArgumentError, ProviderExecutionError
+from modoforge_runtime_common.lora import (
     LoraAnalysis,
     LoraCatalog,
     LoraRecord,
@@ -31,9 +20,27 @@ from modoforge_runtime_common.lora import (  # noqa: E402
     read_safetensors_header,
     sniff_lora_format,
 )
-from modoforge_runtime_common.params import ParamSpec  # noqa: E402
-from modoforge_runtime_common.runtime import CommandParameter, CommandSpec, create_runtime  # noqa: E402
-from modoforge_runtime_common.runtime_cli import RuntimeCLI  # noqa: E402
+from modoforge_runtime_common.params import ParamSpec
+from modoforge_runtime_common.runtime import CommandParameter, CommandSpec, create_runtime
+from modoforge_runtime_common.runtime_cli import RuntimeCLI
+
+_DTYPE_ITEMSIZE = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
 
 
 def write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int]]]) -> None:
@@ -42,7 +49,7 @@ def write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int]]]) -> 
     offset = 0
     blobs: list[bytes] = []
     for name, (dtype, shape) in tensors.items():
-        size = 2
+        size = _DTYPE_ITEMSIZE[dtype]
         for dim in shape:
             size *= dim
         header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
@@ -82,9 +89,7 @@ def _record(lora_id: str = "fal-realism", **overrides) -> LoraRecord:
 
 
 def _catalog(root: Path, *builtin: LoraRecord, download=None) -> LoraCatalog:
-    kwargs = {}
-    if download is not None:
-        kwargs["download"] = download
+    kwargs = {"download": download} if download is not None else {}
     return LoraCatalog(
         root=root,
         builtin=builtin,
@@ -92,6 +97,21 @@ def _catalog(root: Path, *builtin: LoraRecord, download=None) -> LoraCatalog:
         workflows=("fl2va", "ref2va"),
         **kwargs,
     )
+
+
+def _lora_cli(tmp_path: Path, *builtin: LoraRecord) -> RuntimeCLI:
+    runtime = create_runtime(
+        name="demo-lora",
+        package="modoforge_demo_lora_runtime",
+        description="demo",
+        providers=({"kind": "video-generation", "provider": "demo"},),
+        params={"prompt": ParamSpec(key="prompt", description="p")},
+        commands={"generate": CommandSpec(parameters=(CommandParameter("prompt", True),))},
+    )
+    catalog = _catalog(tmp_path / "loras", *builtin)
+    cli = RuntimeCLI(runtime, prog="demo")
+    cli.register_loras(lambda: catalog)
+    return cli
 
 
 def test_header_reader_and_format_sniffing(tmp_path: Path) -> None:
@@ -108,7 +128,7 @@ def test_header_reader_and_format_sniffing(tmp_path: Path) -> None:
     assert sniff_lora_format(()) == "unknown"
 
 
-def test_record_validation_and_json_round_trip() -> None:
+def test_record_validation_and_json_round_trip(tmp_path: Path) -> None:
     record = _record(scale_range=(0.6, 1.0), steps=None, tags=("realism",))
     assert LoraRecord.from_json(json.loads(json.dumps(record.to_json()))) == record
     with pytest.raises(ValueError):
@@ -118,7 +138,7 @@ def test_record_validation_and_json_round_trip() -> None:
     with pytest.raises(ValueError):
         LoraRecord(id="x", display_name="x", role="composable", category="style", workflows=("fl2va",))
     with pytest.raises(InvalidArgumentError):
-        _catalog(Path("/nonexistent"), _record(category="motion"))
+        _catalog(tmp_path / "unused", _record(category="motion"))
 
 
 def test_catalog_merges_builtin_registry_and_marker_records(tmp_path: Path) -> None:
@@ -162,6 +182,7 @@ def test_pull_verifies_size_and_sha_and_writes_marker(tmp_path: Path) -> None:
     calls: list[Path] = []
 
     def fake_download(rec: LoraRecord, target: Path) -> None:
+        del rec
         calls.append(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -181,15 +202,18 @@ def test_pull_verifies_size_and_sha_and_writes_marker(tmp_path: Path) -> None:
     assert marker["analysis"]["targets"] == ["attention"]
     assert marker["sha256"] == record.source.sha256
     entry = catalog.entry(record, "builtin")
-    assert entry["downloaded"] is True and entry["analysis"]["rank"] == 32
+    assert entry["downloaded"] is True
+    assert entry["analysis"]["rank"] == 32
     assert catalog.pull(record.id) == path
     assert calls == [path]
     assert catalog.verify(record.id) == (True, "sha256 ok")
-    # A file placed by hand (or linked from a raw pull) is adopted without re-downloading.
+
+    # A file placed by hand is adopted without re-downloading.
     (tmp_path / "loras" / record.id / "lora.json").unlink()
     assert catalog.downloaded(record) is False
     assert catalog.pull(record.id) == path
-    assert calls == [path] and catalog.downloaded(record) is True
+    assert calls == [path]
+    assert catalog.downloaded(record) is True
     inspected = catalog.inspect(record.id)
     assert inspected["analysis"]["format"] == "comfy"
     assert inspected["metadata"] == {"format": "pt"}
@@ -215,60 +239,62 @@ def test_import_registers_local_file_and_remove_cleans_up(tmp_path: Path) -> Non
     path = catalog.import_file(record, source)
     assert path.is_file()
     stored, status = catalog.record("brand")
-    assert status == "registered" and stored.filename == "brand.safetensors"
+    assert status == "registered"
+    assert stored.filename == "brand.safetensors"
     assert catalog.downloaded(stored) is True
     assert catalog.verify("brand") == (True, "sha256 ok")
     with pytest.raises(InvalidArgumentError):
         catalog.import_file(record, source)
 
-    catalog.remove("brand", keep_files=True)
+    catalog.remove("brand", keep_files=True, unregister=True)
     assert path.is_file()
-    catalog.remove("brand", unregister=True)
+    assert catalog.record("brand")[1] == "custom"
+    catalog.remove("brand")
     assert not path.exists()
     with pytest.raises(InvalidArgumentError):
         catalog.record("brand")
 
 
-def test_runtime_cli_loras_group(tmp_path: Path, monkeypatch, capsys) -> None:
-    monkeypatch.setenv("MODOFORGE_MODELS_DIR", str(tmp_path / "models"))
-    runtime = create_runtime(
-        name="demo-lora",
-        package="modoforge_runtime_common",
-        description="demo",
-        providers=({"kind": "video-generation", "provider": "demo"},),
-        params={"prompt": ParamSpec(key="prompt", description="p")},
-        commands={"generate": CommandSpec(parameters=(CommandParameter("prompt", True),))},
-    )
-    builtin = _record()
-    catalog = _catalog(tmp_path / "loras", builtin)
-    cli = RuntimeCLI(runtime, prog="demo")
-    cli.register_loras(lambda: catalog)
+def test_runtime_cli_loras_list_add_and_pull_validation(tmp_path: Path, capsys) -> None:
+    cli = _lora_cli(tmp_path, _record())
+
     assert cli.run(["loras", "list", "--role", "composable"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["loras"][0]["id"] == "fal-realism"
     assert payload["loras"][0]["status"] == "builtin"
     assert payload["loras"][0]["downloaded"] is False
 
-    source = tmp_path / "x.safetensors"
-    write_safetensors(source, PEFT_TENSORS)
-    assert cli.run([
-        "loras", "import", "--id", "mine", "--file", str(source), "--category", "style",
-        "--workflow", "fl2va", "--trigger-word", "tw", "--default-scale", "0.8",
-    ]) == 0
-    imported = json.loads(capsys.readouterr().out)
-    assert imported["status"] == "registered" and imported["downloaded"] is True
-    assert imported["trigger_words"] == ["tw"] and imported["default_scale"] == 0.8
     assert cli.run([
         "loras", "add", "--id", "remote", "--repo", "a/b", "--revision", "r",
         "--filename", "f.safetensors", "--category", "style", "--workflow", "ref2va",
     ]) == 0
     added = json.loads(capsys.readouterr().out)
     assert added["source"] == {"repo": "a/b", "revision": "r", "filename": "f.safetensors"}
+
+    assert cli.run(["loras", "pull"]) == 20
+
+
+def test_runtime_cli_loras_import_verify_inspect_and_remove(tmp_path: Path, capsys) -> None:
+    cli = _lora_cli(tmp_path, _record())
+    source = tmp_path / "x.safetensors"
+    write_safetensors(source, PEFT_TENSORS)
+
+    assert cli.run([
+        "loras", "import", "--id", "mine", "--file", str(source), "--category", "style",
+        "--workflow", "fl2va", "--trigger-word", "tw", "--default-scale", "0.8",
+    ]) == 0
+    imported = json.loads(capsys.readouterr().out)
+    assert imported["status"] == "registered"
+    assert imported["downloaded"] is True
+    assert imported["trigger_words"] == ["tw"]
+    assert imported["default_scale"] == 0.8
+
     assert cli.run(["loras", "verify"]) == 0
     assert "mine\tOK" in capsys.readouterr().out
+
     assert cli.run(["loras", "inspect", "--id", "mine"]) == 0
     assert json.loads(capsys.readouterr().out)["analysis"]["format"] == "peft"
+
     assert cli.run(["loras", "remove", "--id", "mine", "--unregister"]) == 0
     assert cli.run(["loras", "list", "--downloaded"]) == 0
     assert json.loads(capsys.readouterr().out)["loras"] == []
-    assert cli.run(["loras", "pull"]) == 20

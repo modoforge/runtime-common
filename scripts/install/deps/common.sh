@@ -18,6 +18,8 @@ readonly INSTALLER_BUILD_BACKEND_SPEC="uv_build>=0.10,<0.12"
 IMAGE_APT_UPDATED="${IMAGE_APT_UPDATED:-0}"
 IMAGE_BUILD_PACKAGES_ADDED=()
 IMAGE_APT_BACKUP=""
+INSTALLER_APT_ETC_DIR="${INSTALLER_APT_ETC_DIR:-/etc/apt}"
+INSTALLER_APT_LISTS_DIR="${INSTALLER_APT_LISTS_DIR:-/var/lib/apt/lists}"
 
 installer_has_function() {
   declare -F "$1" >/dev/null 2>&1
@@ -157,7 +159,7 @@ installer_apt_update() {
     local file mirror_code=0
     IMAGE_APT_BACKUP="$(mktemp -d)" || return $?
     if installer_env_flag_enabled MODOFORGE_USE_CHINA_MIRRORS; then
-      for file in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do
+      for file in "${INSTALLER_APT_ETC_DIR}/sources.list.d/debian.sources" "${INSTALLER_APT_ETC_DIR}/sources.list"; do
         [[ -f "${file}" ]] || continue
         sed 's|http://deb.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g; s|http://security.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g' "${file}" > "${IMAGE_APT_BACKUP}/filtered" || return $?
         mv "${file}" "${IMAGE_APT_BACKUP}/" || return $?
@@ -167,8 +169,8 @@ installer_apt_update() {
       mirror_code=$?
       [[ "${mirror_code}" == "1" ]] || return "${mirror_code}"
     fi
-    if [[ -f /etc/apt/apt.conf.d/docker-clean ]]; then
-      mv /etc/apt/apt.conf.d/docker-clean "${IMAGE_APT_BACKUP}/" || return $?
+    if [[ -f "${INSTALLER_APT_ETC_DIR}/apt.conf.d/docker-clean" ]]; then
+      mv "${INSTALLER_APT_ETC_DIR}/apt.conf.d/docker-clean" "${IMAGE_APT_BACKUP}/" || return $?
     fi
     apt-get -o Acquire::Retries=5 update || return $?
     IMAGE_APT_UPDATED=1
@@ -206,13 +208,13 @@ installer_apt_cleanup() {
     IMAGE_BUILD_PACKAGES_ADDED=()
   fi
   if [[ "${IMAGE_APT_UPDATED}" == "1" ]]; then
-    rm -rf /var/lib/apt/lists/*
+    rm -rf "${INSTALLER_APT_LISTS_DIR:?}"/*
     IMAGE_APT_UPDATED=0
   fi
   # The EXIT trap also runs when apt-get update fails before IMAGE_APT_UPDATED is set.
   if [[ -n "${IMAGE_APT_BACKUP}" ]]; then
     local file saved
-    for file in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list /etc/apt/apt.conf.d/docker-clean; do
+    for file in "${INSTALLER_APT_ETC_DIR}/sources.list.d/debian.sources" "${INSTALLER_APT_ETC_DIR}/sources.list" "${INSTALLER_APT_ETC_DIR}/apt.conf.d/docker-clean"; do
       saved="${IMAGE_APT_BACKUP}/${file##*/}"
       [[ -e "${saved}" || -L "${saved}" ]] || continue
       mv -f "${saved}" "${file}" || exit_code=$?

@@ -110,12 +110,24 @@ class Runtime:
     providers: tuple[Mapping[str, Any], ...]
     parameters: RuntimeParameterSpec
     model_domain: str
-    models_root: Path
-    runtime_install_dir: Path
-    third_party_root: Path
     _provider_index: Mapping[ProviderIdentity, Mapping[str, Any]] = field(
         init=False, repr=False,
     )
+
+    @property
+    def models_root(self) -> Path:
+        """Resolve this runtime's model domain directory from the active environment."""
+        return modoforge_models_root() / self.model_domain
+
+    @property
+    def runtime_install_dir(self) -> Path:
+        """Resolve this runtime's installation directory from the active environment."""
+        return runtime_install_dir(self.name)
+
+    @property
+    def third_party_root(self) -> Path:
+        """Resolve this runtime's third-party root from the active environment."""
+        return third_party_root(self.name)
 
     def __post_init__(self) -> None:
         if not _RUNTIME_NAME_PATTERN.fullmatch(self.name):
@@ -229,9 +241,8 @@ def create_runtime(
 ) -> Runtime:
     """Build one validated runtime from constants declared across modules."""
     package_name, version = _runtime_distribution(package)
-    install_dir = runtime_install_dir(name)
     resolved_model_domain = name.replace("-", "_") if model_domain is None else model_domain
-    runtime = Runtime(
+    return Runtime(
         name=name,
         package=package_name,
         version=version,
@@ -242,12 +253,7 @@ def create_runtime(
             commands=commands,
         ),
         model_domain=resolved_model_domain,
-        models_root=modoforge_models_root() / resolved_model_domain,
-        runtime_install_dir=install_dir,
-        third_party_root=third_party_root(name),
     )
-    runtime.models_root.mkdir(parents=True, exist_ok=True)
-    return runtime
 
 
 def _runtime_distribution(module_package: str) -> tuple[str, str]:

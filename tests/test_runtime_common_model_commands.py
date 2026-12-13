@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import types
+from pathlib import Path
 
 import pytest
 
-# The modules and classes below are imported together and patched as objects: other test
-# modules re-import the package, and a command reads its declaration from the module it was built in.
 from modoforge_runtime_common import manifest_command, model_command, runtime_cli
 from modoforge_runtime_common.command_arguments import (
-    DeclaredCommand,
     add_command_arguments,
     provider_identity_options,
 )
@@ -19,6 +18,7 @@ from modoforge_runtime_common.errors import (
     MissingDependencyError,
     ProviderExecutionError,
 )
+from modoforge_runtime_common.model_scan import ModelScanRule
 from modoforge_runtime_common.runtime import create_runtime
 from modoforge_runtime_common.runtime_cli import RuntimeCLI
 from modoforge_runtime_protocol.commands import (
@@ -36,7 +36,6 @@ def _provider(kind: str, provider: str, default: str | None, *models: str) -> di
     return {"kind": kind, "provider": provider, **declared}
 
 
-# The default of asr:alpha is not its first model, and "alpha" names a provider of two kinds.
 BASE = (
     _provider("asr", "alpha", "a-default", "a-extra", "a-default"),
     _provider("vad", "alpha", "v-default", "v-default"),
@@ -58,7 +57,8 @@ def _cli(providers=BASE, fail_on: int | None = None, error: Exception | None = N
 
     def download(request: model_command.ModelDownload) -> None:
         calls.append((request.kind, request.provider, request.model))
-        if len(calls) == fail_on:
+        if fail_on is not None and len(calls) == fail_on:
+            assert error is not None
             raise error
         request.progress(f"stored {request.model}")
 
@@ -80,8 +80,9 @@ def test_arguments_take_their_structure_from_the_declaration() -> None:
 
     args = parser.parse_args(["--name", "x", "--fast"])
     assert (args.name, args.tag, args.fast) == ("x", "a", True)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         parser.parse_args(["--fast"])
+    assert exc.value.code == 2
 
     optional = argparse.ArgumentParser()
     add_command_arguments(optional, DEMO, name={"required": False})
@@ -116,8 +117,18 @@ def _replacement(command: Command) -> Command:
     ))
 
 
+def _scan_rules(root: Path) -> dict[tuple[str, str], ModelScanRule]:
+    return {
+        ("asr", "beta"): ModelScanRule(
+            domain_root=root,
+            cache_root=root / "_cache",
+            local_path_for=lambda _model_id: None,
+        ),
+    }
+
+
 @pytest.mark.parametrize(("module", "name", "register", "arguments"), [
-    (manifest_command, "MODELS_LIST", lambda cli: cli.register_model_list({("asr", "beta"): None}), []),
+    (manifest_command, "MODELS_LIST", lambda cli: cli.register_model_list(_scan_rules(cli.runtime.models_root)), []),
     (model_command, "MODELS_PULL", lambda cli: cli.register_model_downloads(lambda request: None), ["--model", "m"]),
     (model_command, "MODELS_PREFETCH", lambda cli: cli.register_model_downloads(lambda request: None), []),
 ])
@@ -138,38 +149,42 @@ def test_generated_commands_follow_a_changed_declaration(monkeypatch, module, na
 @pytest.mark.parametrize(("name", "register"), [("MODELS_PULL", "register_model_pull"), ("MODELS_PREFETCH", "register_model_prefetch")])
 def test_runtime_supplied_commands_run_under_the_declared_path(monkeypatch, name: str, register: str) -> None:
     calls: list[str] = []
-    handler = argparse.Namespace(
+    handler = types.SimpleNamespace(
         add_arguments=lambda parser: parser.add_argument("--custom", required=True),
         run=lambda args: calls.append(args.custom) or 0,
     )
     cli = RuntimeCLI(_runtime(SOLE), prog="demo")
     getattr(cli, register)(handler)
-    assert cli.run([*getattr(runtime_cli, name).path, "--custom", "x"]) == 0 and calls == ["x"]
+    assert cli.run([*getattr(runtime_cli, name).path, "--custom", "x"]) == 0
+    assert calls == ["x"]
     with pytest.raises(ValueError, match="already registered"):
         getattr(cli, register)(handler)
 
     monkeypatch.setattr(runtime_cli, name, Command(("models", "fetch")))
     moved = RuntimeCLI(_runtime(SOLE), prog="demo")
     getattr(moved, register)(handler)
-    assert moved.run(["models", "fetch", "--custom", "y"]) == 0 and calls == ["x", "y"]
+    assert moved.run(["models", "fetch", "--custom", "y"]) == 0
+    assert calls == ["x", "y"]
 
 
-def test_a_command_outside_the_known_groups_is_refused() -> None:
+def test_a_command_outside_the_known_groups_is_refused(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_cli, "MODELS_PULL", Command(("nope", "run")))
     cli = RuntimeCLI(_runtime(SOLE), prog="demo")
+    handler = types.SimpleNamespace(add_arguments=lambda _p: None, run=lambda _a: 0)
     with pytest.raises(ValueError, match="no command group"):
-        cli._register_declared(DeclaredCommand(Command(("nope", "run")), "help", lambda parser: None, lambda args: 0))
+        cli.register_model_pull(handler)
 
 
-@pytest.mark.parametrize(("make", "command"), [
-    (model_command.make_pull_command, MODELS_PULL), (model_command.make_prefetch_command, MODELS_PREFETCH),
-])
-def test_download_commands_accept_exactly_the_declared_flags(make, command: Command) -> None:
-    parser = argparse.ArgumentParser(add_help=False)
-    make(_runtime(), lambda request: None).add_arguments(parser)
-
-    assert {option for action in parser._actions for option in action.option_strings} == {
-        flag.name for flag in command.flags
-    }
+def test_download_commands_reject_undeclared_flags() -> None:
+    cli, _calls = _cli()
+    for bad_argv in (
+        ["models", "pull", "--kind", "asr", "--provider", "beta", "--model", "b-default", "--device", "cpu"],
+        ["models", "prefetch", "--device", "cpu"],
+        ["models", "prefetch", "--model", "b-default"],
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            cli.parser.parse_args(bad_argv)
+        assert exit_info.value.code == 2
 
 
 def test_pull_downloads_the_selected_model_of_the_selected_provider(capsys) -> None:
@@ -180,7 +195,8 @@ def test_pull_downloads_the_selected_model_of_the_selected_provider(capsys) -> N
     assert calls == [("asr", "beta", "b-default")]
     assert not hasattr(cli.parser.parse_args(arguments), "device")
     lines = capsys.readouterr().out.splitlines()
-    assert "  providers asr:beta" in lines and "[1/1] beta" in lines
+    assert "  providers asr:beta" in lines
+    assert "[1/1] beta" in lines
     assert "  detail   stored b-default" in lines
     assert any(line.startswith("  status   OK ready") for line in lines)
 
@@ -250,7 +266,8 @@ def test_prefetch_skips_a_provider_without_models(capsys) -> None:
     assert cli.run(["models", "prefetch"]) == 0
     assert calls == [("asr", "alpha", "a-default"), ("asr", "beta", "b-default")]
     lines = capsys.readouterr().out.splitlines()
-    assert "  providers asr:alpha, vad:alpha, asr:beta" in lines and "  models    2" in lines
+    assert "  providers asr:alpha, vad:alpha, asr:beta" in lines
+    assert "  models    2" in lines
     assert [line for line in lines if line.startswith(("[", "SKIP"))] == [
         "[1/2] alpha", "SKIP alpha  no models declared", "[2/2] beta",
     ]
@@ -266,7 +283,8 @@ def test_prefetch_with_nothing_to_download_succeeds(providers, arguments, capsys
     assert cli.run(["models", "prefetch", *arguments]) == 0
     assert calls == []
     lines = capsys.readouterr().out.splitlines()
-    assert "  models    0" in lines and not [line for line in lines if line.startswith("[")]
+    assert "  models    0" in lines
+    assert not [line for line in lines if line.startswith("[")]
 
 
 @pytest.mark.parametrize("selection", [[], ["--provider", "alpha"]])
@@ -282,7 +300,8 @@ def test_prefetch_stops_at_the_first_failed_download(selection, error, exit_code
     assert calls == [("asr", "alpha", "a-extra"), ("asr", "alpha", "a-default")]
     captured = capsys.readouterr()
     if exit_code == 2:
-        assert "Traceback" in captured.err and "unexpected failure" in captured.err
+        assert "Traceback" in captured.err
+        assert "unexpected failure" in captured.err
     else:
         envelope = json.loads(captured.err)["error"]
         assert (envelope["reason"], envelope["message"]) == (error.reason, str(error))

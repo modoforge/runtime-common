@@ -27,8 +27,9 @@ def torch_devices() -> tuple[bool, bool]:
         import torch
     except (ImportError, OSError):
         return False, False
+    cuda = getattr(torch, "cuda", None)
     mps = getattr(getattr(torch, "backends", None), "mps", None)
-    return bool(torch.cuda.is_available()), bool(mps is not None and mps.is_available())
+    return bool(cuda is not None and cuda.is_available()), bool(mps is not None and mps.is_available())
 
 
 def check_torch_cuda(
