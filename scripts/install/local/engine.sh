@@ -438,7 +438,6 @@ installer_install_pytorch_from_repository() {
 }
 
 installer_install_default_pytorch() {
-  [[ "${RUNTIME_SKIP_DEFAULT_PYTORCH:-0}" != "1" ]] || return 0
   (( ${#RUNTIME_PYTORCH[@]} > 0 )) || return 0
   if installer_profile_uses_cuda "${PROFILE}"; then
     installer_install_pytorch_from_repository "${CUDA_TAG}" "${RUNTIME_PYTORCH[@]}"
@@ -500,11 +499,9 @@ installer_write_local_contract() {
   fi
 
   "${VENV_PY}" "${APP_SUPPORT_DIR}/write_contract.py" "${contract_args[@]}" || return $?
-  if [[ "${RUNTIME_FINALIZE_MANIFEST:-1}" != "0" ]]; then
-    "${BIN_DIR}/${RUNTIME_PACKAGE}" manifest install \
-      --input "${MANIFEST}" \
-      --output "${MANIFEST}"
-  fi
+  "${BIN_DIR}/${RUNTIME_PACKAGE}" manifest install \
+    --input "${MANIFEST}" \
+    --output "${MANIFEST}"
 }
 
 installer_print_summary() {
@@ -541,10 +538,6 @@ installer_main() {
 
   installer_read_config --profile "${PROFILE}" --cuda-tag "${CUDA_TAG}" || return "${INSTALLER_USAGE_ERROR}"
   installer_initialize_paths || return $?
-
-  if installer_has_function runtime_validate_profile; then
-    runtime_validate_profile || return $?
-  fi
 
   INSTALLER_TMP_DEPS_DIR="$(mktemp -d)"
   trap 'rm -rf "${INSTALLER_TMP_DEPS_DIR:-}"' EXIT
