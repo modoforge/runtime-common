@@ -47,6 +47,16 @@ def test_deps_caches_locked_per_architecture(deps_stage: list[str], deps_run: st
     assert "--mount=type=cache,id=pip-${TARGETARCH},target=/root/.cache/pip,sharing=locked" in tokens
 
 
+@pytest.mark.parametrize("dockerfile", ["runtime.dockerfile", "runtime-cuda-toolkit.dockerfile"])
+def test_runtime_stage_mounts_only_base_guard_from_deps(dockerfile: str) -> None:
+    lines = (COMMON_ROOT / "docker" / dockerfile).read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+    app_run = next(line for line in lines if line.startswith("RUN ") and "image_app.sh" in line)
+    tokens = shlex.split(app_run)
+    assert "--mount=type=bind,from=runtime_common,source=scripts/install/app,target=/tmp/common/app,ro" in tokens
+    assert "--mount=type=bind,from=runtime_common,source=scripts/install/deps/base_guard.py,target=/tmp/common/deps/base_guard.py,ro" in tokens
+    assert not any("source=scripts/install/deps," in token for token in tokens)
+
+
 @pytest.mark.parametrize(("mirrors", "fail_update"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("layout", ["legacy", "deb822", "both", "absent"])
 def test_apt_cleanup_restores_original_files(tmp_path: Path, mirrors: bool, fail_update: bool, layout: str) -> None:

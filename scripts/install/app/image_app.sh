@@ -76,6 +76,10 @@ if installer_has_function runtime_configure_launchers; then
   runtime_configure_launchers
 fi
 
+if [[ -f "${PROTECTED_BEFORE}" ]]; then
+  "${IMAGE_PYTHON}" "${SCRIPT_DIR}/../deps/base_guard.py" diff-protected "${PROTECTED_BEFORE}"
+fi
+
 contract_args=(
   --mode image
   --runtime-name "${MODOFORGE_RUNTIME_NAME}"
@@ -86,10 +90,6 @@ contract_args=(
   --modoforge-home /opt/modoforge
   --models-dir /models
 )
-
-if [[ -f "${PROTECTED_BEFORE}" ]]; then
-  contract_args+=(--verify-protected "${PROTECTED_BEFORE}")
-fi
 
 if declare -p RUNTIME_EXTRA_LAUNCHERS >/dev/null 2>&1; then
   for ((idx = 0; idx < ${#RUNTIME_EXTRA_LAUNCHERS[@]}; idx += 2)); do

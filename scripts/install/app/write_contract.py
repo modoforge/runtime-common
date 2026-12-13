@@ -9,11 +9,9 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import difflib
 import importlib
 import importlib.metadata
 import json
-import os
 import platform
 import re
 import shlex
@@ -24,30 +22,6 @@ from pathlib import Path
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LAUNCHER_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 SUBCOMMAND = re.compile(r"^[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+)*$")
-BASE_PROTECTED = {"torch", "torchaudio", "torchcodec", "torchvision", "triton"}
-
-
-def verify_protected_snapshot(before_path: Path) -> None:
-    protect_vllm = bool(os.environ.get("MODOFORGE_BASE_VLLM_VERSION"))
-    before = before_path.read_text(encoding="utf-8").splitlines()
-    after_entries: list[str] = []
-    for dist in importlib.metadata.distributions():
-        raw_name = dist.metadata.get("Name", "")
-        if not raw_name:
-            continue
-        name = re.sub(r"[-_.]+", "-", raw_name).lower()
-        if (
-            name in BASE_PROTECTED
-            or name.startswith("nvidia-")
-            or (protect_vllm and (name == "vllm" or name.startswith("flashinfer-")))
-        ):
-            after_entries.append(f"{name}=={dist.version}")
-    after = sorted(set(after_entries))
-    if before != after:
-        diff = "\n".join(
-            difflib.unified_diff(before, after, fromfile=str(before_path), tofile="current", lineterm="")
-        )
-        raise ValueError("protected base distributions changed during install:\n" + diff)
 
 
 def validate_env_name(name: str) -> str:
@@ -253,11 +227,8 @@ def main() -> int:
     parser.add_argument("--default-env", action="append", default=[])
     parser.add_argument("--prepend-path", action="append", default=[])
     parser.add_argument("--manifest-extra-json", default="")
-    parser.add_argument("--verify-protected", type=Path, default=None)
     args = parser.parse_args()
     try:
-        if args.verify_protected is not None:
-            verify_protected_snapshot(args.verify_protected)
         write_contract(args)
     except (OSError, ValueError, KeyError, importlib.metadata.PackageNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)

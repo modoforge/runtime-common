@@ -61,10 +61,13 @@ RUN --mount=type=bind,from=runtime_common,source=pyproject.toml,target=/tmp/comm
     --mount=type=bind,from=runtime_common,source=scripts/install/app,target=/tmp/common-app,ro \
     bash /tmp/common-app/image_install_pkg.sh /tmp/common
 
+# Mount only base_guard.py from deps/ so edits to unrelated deps scripts do not
+# invalidate Stage 2 while keeping one source of truth for protected packages.
 RUN --mount=type=bind,source=pyproject.toml,target=/tmp/rt/pyproject.toml,ro \
     --mount=type=bind,source=src,target=/tmp/rt/src,ro \
-    --mount=type=bind,from=runtime_common,source=scripts/install/app,target=/tmp/common-app,ro \
+    --mount=type=bind,from=runtime_common,source=scripts/install/app,target=/tmp/common/app,ro \
+    --mount=type=bind,from=runtime_common,source=scripts/install/deps/base_guard.py,target=/tmp/common/deps/base_guard.py,ro \
     --mount=type=bind,from=app_input,target=/tmp/app-input,ro \
-    bash /tmp/common-app/image_app.sh /tmp/rt /tmp/app-input
+    bash /tmp/common/app/image_app.sh /tmp/rt /tmp/app-input
 
 ENTRYPOINT ["/opt/runtime/bin/runtime-entrypoint"]

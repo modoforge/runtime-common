@@ -372,6 +372,19 @@ def test_image_two_stage_scripts_end_to_end_offline(tmp_path: Path) -> None:
     assert (runtime_dir / "third_party" / "marker").read_text(encoding="utf-8").strip() == "ok"
 
     subprocess.run(["bash", str(COMMON_ROOT / "scripts/install/app/image_install_pkg.sh"), str(COMMON_ROOT)], check=True, env=env)
+
+    # Verify image_app.sh catches protected base distribution drift via base_guard.py.
+    tampered_dist = site_packages / "torch-9.9.9.dist-info"
+    tampered_dist.mkdir()
+    (tampered_dist / "METADATA").write_text("Metadata-Version: 2.1\nName: torch\nVersion: 9.9.9\n", encoding="utf-8")
+    tampered = subprocess.run(
+        ["bash", str(COMMON_ROOT / "scripts/install/app/image_app.sh"), str(rt_src), str(app_input)],
+        check=False, env=env, capture_output=True, text=True,
+    )
+    assert tampered.returncode != 0
+    assert "protected base distributions changed" in tampered.stderr
+    shutil.rmtree(tampered_dist)
+
     subprocess.run(["bash", str(COMMON_ROOT / "scripts/install/app/image_app.sh"), str(rt_src), str(app_input)], check=True, env=env)
 
     assert (runtime_dir / "bin" / "runtime-entrypoint").is_file()
