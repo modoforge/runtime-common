@@ -18,6 +18,8 @@ from pathlib import Path
 
 
 BASE_PROTECTED = {"torch", "torchaudio", "torchcodec", "torchvision", "triton"}
+ENV_PREFIX_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT")
+FORBIDDEN_PYTHON_VARS = ("PYTHONHOME", "PYTHONPATH")
 
 
 def normalize_name(name: str) -> str:
@@ -45,6 +47,45 @@ def collect_protected(*, protect_vllm: bool) -> list[str]:
     return sorted(set(entries))
 
 
+def check_base_python_environment() -> str | None:
+    for var in FORBIDDEN_PYTHON_VARS:
+        value = os.environ.get(var)
+        if value:
+            return f"image install must not set {var} (got {value!r})"
+
+    declared_prefix = os.environ.get("MODOFORGE_BASE_PYTHON_PREFIX", "")
+    if declared_prefix:
+        if not os.path.isabs(declared_prefix):
+            return f"MODOFORGE_BASE_PYTHON_PREFIX must be an absolute path, got {declared_prefix!r}"
+        expected_prefix = os.path.realpath(declared_prefix)
+    else:
+        expected_prefix = os.path.realpath(sys.base_prefix)
+
+    actual_prefix = os.path.realpath(sys.prefix)
+    if actual_prefix != expected_prefix:
+        return (
+            f"image install must use the base image Python environment "
+            f"({expected_prefix}), not {actual_prefix}"
+        )
+
+    for var in ENV_PREFIX_VARS:
+        value = os.environ.get(var)
+        if not value:
+            continue
+        if not declared_prefix:
+            return (
+                f"image install must use the base image system Python ({expected_prefix}), "
+                f"not {var}={value!r}"
+            )
+        if not os.path.isabs(value) or os.path.realpath(value) != expected_prefix:
+            return (
+                f"{var}={value!r} does not match declared base Python environment "
+                f"({expected_prefix})"
+            )
+
+    return None
+
+
 def cmd_check_python(args: argparse.Namespace) -> int:
     minimum = tuple(map(int, args.min_version.split(".")))
     maximum = tuple(map(int, args.max_exclusive.split("."))) if args.max_exclusive else None
@@ -56,12 +97,9 @@ def cmd_check_python(args: argparse.Namespace) -> int:
         )
         return 64
     if args.require_base_prefix:
-        expected_prefix = os.environ.get("MODOFORGE_BASE_PYTHON_PREFIX") or sys.base_prefix
-        if sys.prefix != expected_prefix:
-            print(
-                f"image install must use the base image Python environment ({expected_prefix}), not {sys.prefix}",
-                file=sys.stderr,
-            )
+        error = check_base_python_environment()
+        if error:
+            print(error, file=sys.stderr)
             return 64
     return 0
 

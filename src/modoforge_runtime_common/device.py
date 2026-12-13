@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
 
 from .errors import InvalidArgumentError
 
@@ -28,6 +29,23 @@ def torch_devices() -> tuple[bool, bool]:
         return False, False
     mps = getattr(getattr(torch, "backends", None), "mps", None)
     return bool(torch.cuda.is_available()), bool(mps is not None and mps.is_available())
+
+
+def check_torch_cuda(
+    torch_module: Any,
+    *,
+    environment_only: bool = False,
+) -> tuple[bool, str | None]:
+    """Check Torch CUDA availability, allowing GPU-less CUDA wheels in ``environment_only`` mode."""
+    cuda_module = getattr(torch_module, "cuda", None)
+    if cuda_module is not None and bool(cuda_module.is_available()):
+        return True, None
+    cuda_version = getattr(getattr(torch_module, "version", None), "cuda", None)
+    if not cuda_version:
+        return False, "CUDA-enabled PyTorch is required"
+    if environment_only:
+        return True, f"CUDA {cuda_version} build; no GPU detected"
+    return False, "CUDA is not available"
 
 
 def available_device_families() -> frozenset[str]:
@@ -83,6 +101,7 @@ __all__ = [
     "DEFAULT_SUPPORTED_DEVICES",
     "device_family",
     "torch_devices",
+    "check_torch_cuda",
     "available_device_families",
     "resolve_device",
     "resolve_runtime_device",

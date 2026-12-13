@@ -149,6 +149,98 @@ def test_base_guard_check_python_and_report(tmp_path):
     assert "vllm" in bad_vllm.stderr
 
 
+def test_base_guard_require_base_prefix_environment_contract(tmp_path):
+    venv_dir = tmp_path / "base-venv"
+    other_venv = tmp_path / "other-venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    other_venv.mkdir()
+    venv_link = tmp_path / "venv-link"
+    venv_link.symlink_to(venv_dir)
+
+    venv_py = str(venv_dir / "bin" / "python")
+    major, minor = sys.version_info[:2]
+
+    def run_guard(python_exe, extra_env, *, require_base=True):
+        cmd = [
+            python_exe, "-E", str(BASE_GUARD), "check-python",
+            "--min", f"{major}.{minor}", "--max-exclusive", f"{major}.{minor + 1}",
+        ]
+        if require_base:
+            cmd.append("--require-base-prefix")
+        env = {"PATH": os.environ["PATH"], **extra_env}
+        return subprocess.run(cmd, check=False, env=env, capture_output=True, text=True)
+
+    # Without --require-base-prefix (local installer mode), host env vars are ignored.
+    assert run_guard(
+        venv_py,
+        {"VIRTUAL_ENV": str(other_venv), "PYTHONPATH": "/tmp/extra"},
+        require_base=False,
+    ).returncode == 0
+
+    # Venv without declared MODOFORGE_BASE_PYTHON_PREFIX must be rejected.
+    no_decl = run_guard(venv_py, {})
+    assert no_decl.returncode == 64
+    assert "base image Python environment" in no_decl.stderr
+
+    # Declared base prefix works with PATH-only venv and with matching pointer vars (including symlink + trailing slash).
+    assert run_guard(venv_py, {"MODOFORGE_BASE_PYTHON_PREFIX": str(venv_dir)}).returncode == 0
+    for var in ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT"):
+        ok = run_guard(
+            venv_py,
+            {
+                "MODOFORGE_BASE_PYTHON_PREFIX": str(venv_link) + "/",
+                var: str(venv_dir),
+            },
+        )
+        assert ok.returncode == 0, (var, ok.stderr)
+
+    # Mismatched or relative pointer vars must fail with exit 64.
+    for var in ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT"):
+        bad_mismatch = run_guard(
+            venv_py,
+            {"MODOFORGE_BASE_PYTHON_PREFIX": str(venv_dir), var: str(other_venv)},
+        )
+        assert bad_mismatch.returncode == 64
+        assert var in bad_mismatch.stderr
+
+        bad_rel = run_guard(
+            venv_py,
+            {"MODOFORGE_BASE_PYTHON_PREFIX": str(venv_dir), var: "relative-venv"},
+        )
+        assert bad_rel.returncode == 64
+        assert var in bad_rel.stderr
+
+    # Relative MODOFORGE_BASE_PYTHON_PREFIX must fail cleanly.
+    bad_decl = run_guard(venv_py, {"MODOFORGE_BASE_PYTHON_PREFIX": "relative/prefix"})
+    assert bad_decl.returncode == 64
+    assert "MODOFORGE_BASE_PYTHON_PREFIX" in bad_decl.stderr
+
+    # Always-forbidden overrides must fail cleanly with exit 64 (even broken PYTHONHOME, thanks to -E).
+    for var, bad_val in (
+        ("PYTHONPATH", "/tmp/poison"),
+        ("PYTHONHOME", "/nonexistent/broken-pythonhome"),
+    ):
+        bad_override = run_guard(
+            venv_py,
+            {"MODOFORGE_BASE_PYTHON_PREFIX": str(venv_dir), var: bad_val},
+        )
+        assert bad_override.returncode == 64
+        assert var in bad_override.stderr
+
+    # System Python (sys.prefix == sys.base_prefix): clean passes; pointer vars without declaration fail.
+    base_py = getattr(sys, "_base_executable", sys.executable)
+    if os.path.realpath(
+        subprocess.check_output([base_py, "-E", "-c", "import os, sys; print(os.path.realpath(sys.prefix))"], text=True).strip()
+    ) == os.path.realpath(
+        subprocess.check_output([base_py, "-E", "-c", "import os, sys; print(os.path.realpath(sys.base_prefix))"], text=True).strip()
+    ):
+        assert run_guard(base_py, {}).returncode == 0
+        for var in ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_PROJECT_ENVIRONMENT"):
+            bad_sys = run_guard(base_py, {var: str(venv_dir)})
+            assert bad_sys.returncode == 64
+            assert var in bad_sys.stderr
+
+
 def test_write_contract_local_and_image_with_spaces_in_paths(tmp_path, monkeypatch):
     mod = runpy.run_path(str(WRITE_CONTRACT))
 
@@ -347,6 +439,8 @@ runtime_manifest_extra_json() { printf '{"custom":"yes"}'; }
 
     runtime_dir = tmp_path / "opt-runtime"
     runtime_dir.mkdir()
+    venv_link = tmp_path / "base-py-link"
+    venv_link.symlink_to(venv_dir)
     major, minor = sys.version_info[:2]
     env = {
         "PATH": os.environ["PATH"],
@@ -362,8 +456,30 @@ runtime_manifest_extra_json() { printf '{"custom":"yes"}'; }
         "RUNTIME_PYTORCH_PINS": "",
         "MODOFORGE_BASE_CUDA_TAG": "cpu",
         "MODOFORGE_IMAGE_PYTHON": str(py),
-        "MODOFORGE_BASE_PYTHON_PREFIX": str(venv_dir.resolve()),
+        "MODOFORGE_BASE_PYTHON_PREFIX": str(venv_link),
+        "VIRTUAL_ENV": str(venv_dir),
     }
+
+    # Conflicting VIRTUAL_ENV or broken PYTHONHOME must be rejected cleanly with exit 64.
+    bad_venv = subprocess.run(
+        ["bash", str(COMMON_ROOT / "scripts/install/deps/image_deps.sh"), str(deps_input)],
+        check=False,
+        env={**env, "VIRTUAL_ENV": str(tmp_path / "wrong-venv")},
+        capture_output=True,
+        text=True,
+    )
+    assert bad_venv.returncode == 64
+    assert "VIRTUAL_ENV" in bad_venv.stderr
+
+    bad_home = subprocess.run(
+        ["bash", str(COMMON_ROOT / "scripts/install/deps/image_deps.sh"), str(deps_input)],
+        check=False,
+        env={**env, "PYTHONHOME": "/nonexistent/pythonhome"},
+        capture_output=True,
+        text=True,
+    )
+    assert bad_home.returncode == 64
+    assert "PYTHONHOME" in bad_home.stderr
 
     subprocess.run(
         ["bash", str(COMMON_ROOT / "scripts/install/deps/image_deps.sh"), str(deps_input)],
@@ -421,3 +537,411 @@ def test_local_paths_are_anchored_to_install_cwd(tmp_path, custom_venv):
         tmp_path / "relative home", tmp_path / "my models",
         tmp_path / "my models/demo", install / "third_party",
     ]
+
+
+@pytest.mark.parametrize("installer", ["pip", "uv"])
+def test_local_app_phase_force_reinstalls_edited_source_without_touching_deps(tmp_path, installer):
+    import shutil
+    import zipfile
+
+    uv_bin = shutil.which("uv")
+    if installer == "uv" and not uv_bin:
+        pytest.skip("uv is not installed")
+
+    backend_code = """
+import pathlib, zipfile
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    import tomllib
+    data = tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))
+    name = data["project"]["name"]
+    version = data["project"]["version"]
+    dist = name.replace("-", "_")
+    whl = pathlib.Path(wheel_directory) / f"{dist}-{version}-py3-none-any.whl"
+    dist_info = f"{dist}-{version}.dist-info"
+    with zipfile.ZipFile(whl, "w") as zf:
+        records = []
+        src_root = pathlib.Path("src")
+        for file in sorted(src_root.rglob("*.py")):
+            arcname = file.relative_to(src_root).as_posix()
+            zf.write(file, arcname)
+            records.append(f"{arcname},,")
+        zf.writestr(f"{dist_info}/METADATA", f"Metadata-Version: 2.1\\nName: {name}\\nVersion: {version}\\n")
+        zf.writestr(f"{dist_info}/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+        records.extend([f"{dist_info}/METADATA,,", f"{dist_info}/WHEEL,,", f"{dist_info}/RECORD,,"])
+        scripts = data["project"].get("scripts", {})
+        if scripts:
+            ep = "[console_scripts]\\n" + "".join(f"{k} = {v}\\n" for k, v in scripts.items())
+            zf.writestr(f"{dist_info}/entry_points.txt", ep)
+            records.append(f"{dist_info}/entry_points.txt,,")
+        zf.writestr(f"{dist_info}/RECORD", "\\n".join(records) + "\\n")
+    return whl.name
+"""
+    common_dir = tmp_path / "runtime-common"
+    (common_dir / "src" / "modoforge_runtime_common").mkdir(parents=True)
+    (common_dir / "scripts").symlink_to(COMMON_ROOT / "scripts")
+    (common_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["uv_build>=0.10,<0.12"]\nbuild-backend = "uv_build"\n'
+        '[project]\nname = "modoforge-runtime-common"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (common_dir / "src" / "modoforge_runtime_common" / "__init__.py").write_text("COMMON_VER = 1\n", encoding="utf-8")
+
+    rt_dir = tmp_path / "runtimes" / "demo"
+    pkg_dir = rt_dir / "src" / "modoforge_demo_runtime"
+    pkg_dir.mkdir(parents=True)
+    major, minor = sys.version_info[:2]
+    (rt_dir / "pyproject.toml").write_text(
+        f"""
+[build-system]
+requires = ["uv_build>=0.10,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "modoforge-demo-runtime"
+version = "0.1.0"
+requires-python = ">={major}.{minor},<{major}.{minor + 1}"
+dependencies = ["modoforge-runtime-common==0.1.0"]
+
+[project.scripts]
+modoforge-demo-runtime = "modoforge_demo_runtime.cli:main"
+
+[tool.modoforge.runtime]
+schema-version = 1
+default-python = "{major}.{minor}"
+profiles = ["cpu"]
+""",
+        encoding="utf-8",
+    )
+    (pkg_dir / "__init__.py").write_text("APP_VER = 1\n", encoding="utf-8")
+    (pkg_dir / "__main__.py").write_text("from modoforge_demo_runtime.cli import main\nraise SystemExit(main())\n", encoding="utf-8")
+    (pkg_dir / "cli.py").write_text(
+        """
+import argparse, json, pathlib
+
+def build_parser():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("doctor")
+    m = sub.add_parser("manifest")
+    ms = m.add_subparsers(dest="mcmd")
+    mi = ms.add_parser("install")
+    mi.add_argument("--input", required=True)
+    mi.add_argument("--output", required=True)
+    return p
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.cmd == "manifest" and args.mcmd == "install":
+        data = json.loads(pathlib.Path(args.input).read_text("utf-8"))
+        pathlib.Path(args.output).write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+    return 0
+""",
+        encoding="utf-8",
+    )
+
+    install_dir = tmp_path / "installed"
+    venv_dir = install_dir / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    venv_py = venv_dir / "bin" / "python"
+    site_packages = Path(
+        subprocess.check_output(
+            [str(venv_py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+    # Pre-install offline uv_build stub (simulating --phase deps via installer_ensure_build_backend).
+    (site_packages / "uv_build.py").write_text(backend_code, encoding="utf-8")
+
+    dep_whl = tmp_path / "thirdparty-1.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(dep_whl, "w") as zf:
+        zf.writestr("thirdparty/__init__.py", "MARKER = 42\n")
+        zf.writestr("thirdparty-1.0.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: thirdparty\nVersion: 1.0.0\n")
+        zf.writestr("thirdparty-1.0.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        zf.writestr("thirdparty-1.0.0.dist-info/RECORD", "")
+    subprocess.run([str(venv_py), "-m", "pip", "install", "--no-deps", str(dep_whl)], check=True, capture_output=True)
+
+    # Isolate PATH when testing pip so engine.sh does not auto-discover uv.
+    if installer == "pip":
+        clean_bin = tmp_path / "clean-bin"
+        clean_bin.mkdir()
+        for tool in ("bash", "dirname", "env", "mkdir", "mktemp", "rm", "tr"):
+            found = shutil.which(tool)
+            if found:
+                (clean_bin / tool).symlink_to(found)
+        path_env = str(clean_bin)
+        uv_env = ""
+    else:
+        path_env = os.environ["PATH"]
+        uv_env = uv_bin
+
+    env = {
+        "PATH": path_env,
+        "HOME": str(tmp_path),
+        "PYTHON_BIN": sys.executable,
+        "UV_BIN": uv_env,
+        "MODOFORGE_HOME": str(tmp_path / "mf-home"),
+        "PIP_NO_INDEX": "1",
+        "UV_OFFLINE": "1",
+        "RUNTIME_DIR": str(rt_dir),
+        "RUNTIME_COMMON_DIR": str(common_dir),
+    }
+
+    def run_app_phase():
+        subprocess.run(
+            [
+                "bash",
+                "-euc",
+                'source "${RUNTIME_COMMON_DIR}/scripts/install/local/engine.sh"\ninstaller_main cpu "$1" --phase app',
+                "test",
+                str(install_dir),
+            ],
+            check=True,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    run_app_phase()
+    out1 = subprocess.check_output(
+        [str(venv_py), "-c", "import modoforge_runtime_common as c, modoforge_demo_runtime as d, thirdparty as t; print(c.COMMON_VER, d.APP_VER, t.MARKER)"],
+        text=True,
+    ).strip()
+    assert out1 == "1 1 42"
+
+    # Edit both packages without bumping their 0.1.0 version and re-run --phase app.
+    (common_dir / "src" / "modoforge_runtime_common" / "__init__.py").write_text("COMMON_VER = 2\n", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("APP_VER = 2\n", encoding="utf-8")
+    run_app_phase()
+    out2 = subprocess.check_output(
+        [str(venv_py), "-c", "import modoforge_runtime_common as c, modoforge_demo_runtime as d, thirdparty as t; print(c.COMMON_VER, d.APP_VER, t.MARKER)"],
+        text=True,
+    ).strip()
+    assert out2 == "2 2 42"
+
+
+def test_installer_ensure_build_backend_installs_only_when_missing(tmp_path):
+    venv_dir = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    venv_py = venv_dir / "bin" / "python"
+    site_packages = Path(
+        subprocess.check_output(
+            [str(venv_py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+    log_path = tmp_path / "pip.log"
+    common_sh = COMMON_ROOT / "scripts/install/deps/common.sh"
+
+    script = """
+    source "$1"
+    INSTALLER_PYTHON="$2"
+    LOG_PATH="$3"
+    installer_pip() { printf '%s\\n' "$*" >> "${LOG_PATH}"; }
+    installer_ensure_build_backend
+    """
+    subprocess.run(["bash", "-euc", script, "test", str(common_sh), str(venv_py), str(log_path)], check=True)
+    assert log_path.read_text(encoding="utf-8").splitlines() == ["install uv_build>=0.10,<0.12"]
+
+    (site_packages / "uv_build.py").write_text("", encoding="utf-8")
+    subprocess.run(["bash", "-euc", script, "test", str(common_sh), str(venv_py), str(log_path)], check=True)
+    assert log_path.read_text(encoding="utf-8").splitlines() == ["install uv_build>=0.10,<0.12"]
+
+
+def test_local_uv_index_isolation_and_pytorch_fallback(tmp_path):
+    import shutil
+
+    engine = COMMON_ROOT / "scripts/install/local/engine.sh"
+    mock_uv = tmp_path / "mock-uv"
+    mock_uv.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+printf 'PIPI=%s|DEF=%s|IDX=%s|EXTRA=%s|UVI=%s|PIPE=%s|ARGS=%s\\n' \\
+  "${PIP_INDEX_URL-<unset>}" \\
+  "${UV_DEFAULT_INDEX-<unset>}" \\
+  "${UV_INDEX_URL-<unset>}" \\
+  "${UV_EXTRA_INDEX_URL-<unset>}" \\
+  "${UV_INDEX-<unset>}" \\
+  "${PIP_EXTRA_INDEX_URL-<unset>}" \\
+  "$*" >> "${MOCK_UV_LOG}"
+case "${MOCK_FAIL_MODE:-none}" in
+  aliyun_and_nju)
+    if [[ "$*" == *"--no-index"* ]] || [[ "$*" == *"mirrors.nju.edu.cn"* ]]; then exit 1; fi
+    ;;
+  deps)
+    if [[ "$*" != *"--no-index"* && "$*" != *"--index-url"* ]]; then exit 1; fi
+    ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    mock_uv.chmod(0o755)
+
+    def run_case(name, script, *, fail_mode="none", china="1"):
+        log_path = tmp_path / f"{name}.log"
+        subprocess.run(
+            ["bash", "-euc", script, "test", str(engine), str(mock_uv)],
+            check=True,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(tmp_path),
+                "MOCK_UV_LOG": str(log_path),
+                "MOCK_FAIL_MODE": fail_mode,
+                "MODOFORGE_USE_CHINA_MIRRORS": china,
+                "UV_INDEX": "https://outer-extra.example/simple",
+            },
+            capture_output=True,
+            text=True,
+        )
+        return log_path.read_text(encoding="utf-8").splitlines()
+
+    isolated = "PIPI=<unset>|DEF=<unset>|IDX=<unset>|EXTRA=<unset>|UVI=<unset>|PIPE=<unset>|"
+
+    # Case A: Aliyun flat wheel succeeds -> PyPI completes deps on China mirrors -> stops.
+    lines_a = run_case(
+        "aliyun_ok",
+        """
+        source "$1"
+        UV_BIN="$2"
+        VENV_PY="/fake/venv/bin/python"
+        installer_apply_network_mirrors
+        installer_install_pytorch_from_repository cu124 torch==2.5.1
+        """,
+    )
+    assert len(lines_a) == 2, lines_a
+    assert isolated in lines_a[0] and "--no-index --no-deps --find-links https://mirrors.aliyun.com/pytorch-wheels/cu124/" in lines_a[0]
+    assert "DEF=https://pypi.tuna.tsinghua.edu.cn/simple|" in lines_a[1]
+    assert "EXTRA=https://mirrors.aliyun.com/pypi/simple https://mirrors.cloud.tencent.com/pypi/simple|" in lines_a[1]
+
+    # Case B: Aliyun fails & NJU fails -> falls back to official PyTorch index (without --no-deps).
+    lines_b = run_case(
+        "aliyun_and_nju_fail",
+        """
+        source "$1"
+        UV_BIN="$2"
+        VENV_PY="/fake/venv/bin/python"
+        installer_apply_network_mirrors
+        installer_install_pytorch_from_repository cu124 torch==2.5.1
+        # Non-PyTorch explicit --index-url unsets UV_DEFAULT_INDEX while keeping extra mirrors.
+        UV_DEFAULT_INDEX="https://outer.example/simple" \
+          installer_pip install --index-url "https://custom.example/simple" demo-pkg
+        """,
+        fail_mode="aliyun_and_nju",
+    )
+    assert len(lines_b) == 4, lines_b
+    assert isolated in lines_b[0] and "--no-index" in lines_b[0]
+    assert isolated in lines_b[1] and "--index-url https://mirrors.nju.edu.cn/pytorch/whl/cu124" in lines_b[1] and "--no-deps" not in lines_b[1]
+    assert isolated in lines_b[2] and "--index-url https://download.pytorch.org/whl/cu124" in lines_b[2] and "--no-deps" not in lines_b[2]
+    assert "--index-url https://custom.example/simple" in lines_b[3]
+    assert "DEF=<unset>|IDX=<unset>|" in lines_b[3]
+    assert "EXTRA=https://mirrors.aliyun.com/pypi/simple https://mirrors.cloud.tencent.com/pypi/simple|" in lines_b[3]
+
+    # Case C: Aliyun succeeds, China PyPI dep completion fails -> falls back to NJU full index.
+    lines_c = run_case(
+        "deps_fail",
+        """
+        source "$1"
+        UV_BIN="$2"
+        VENV_PY="/fake/venv/bin/python"
+        installer_apply_network_mirrors
+        installer_install_pytorch_from_repository cu124 torch==2.5.1
+        """,
+        fail_mode="deps",
+    )
+    assert len(lines_c) == 3, lines_c
+    assert isolated in lines_c[0] and "--no-index" in lines_c[0]
+    assert "DEF=https://pypi.tuna.tsinghua.edu.cn/simple|" in lines_c[1]
+    assert isolated in lines_c[2] and "--index-url https://mirrors.nju.edu.cn/pytorch/whl/cu124" in lines_c[2]
+
+    # Case D: China mirrors disabled -> single direct official PyTorch install.
+    lines_d = run_case(
+        "default_direct",
+        """
+        source "$1"
+        UV_BIN="$2"
+        VENV_PY="/fake/venv/bin/python"
+        installer_apply_network_mirrors
+        installer_install_pytorch_from_repository cu124 torch==2.5.1
+        """,
+        china="0",
+    )
+    assert len(lines_d) == 1, lines_d
+    assert isolated in lines_d[0] and "--index-url https://download.pytorch.org/whl/cu124" in lines_d[0] and "--no-deps" not in lines_d[0]
+
+    # Case E: Invalid boolean value fails cleanly with usage error (64).
+    bad_flag = subprocess.run(
+        ["bash", "-euc", 'source "$1"\ninstaller_apply_network_mirrors', "test", str(engine)],
+        check=False,
+        env={"PATH": os.environ["PATH"], "MODOFORGE_USE_CHINA_MIRRORS": "maybe"},
+        capture_output=True,
+        text=True,
+    )
+    assert bad_flag.returncode == 64
+
+    # Case F: Invalid RUNTIME_PREPARE_SOURCES_PHASE fails cleanly with software error (70).
+    ok_phase = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"\ninstaller_validate_prepare_sources_phase before-dependencies\ninstaller_validate_prepare_sources_phase after-dependencies',
+            "test",
+            str(COMMON_ROOT / "scripts/install/deps/common.sh"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_phase.returncode == 0
+    bad_phase = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"\ninstaller_validate_prepare_sources_phase after-deps',
+            "test",
+            str(COMMON_ROOT / "scripts/install/deps/common.sh"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_phase.returncode == 70
+    assert "invalid RUNTIME_PREPARE_SOURCES_PHASE: after-deps" in bad_phase.stderr
+
+    # Real uv offline check: queries only the requested --index-url.
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        venv_dir = tmp_path / "real-uv-venv"
+        subprocess.run([uv_bin, "venv", str(venv_dir)], check=True, capture_output=True)
+        res = subprocess.run(
+            [
+                "bash",
+                "-euc",
+                """
+                source "$1"
+                UV_BIN="$2"
+                VENV_PY="$3"
+                MODOFORGE_USE_CHINA_MIRRORS=1
+                installer_apply_network_mirrors
+                installer_run_venv_pip install 1 --dry-run --offline -v \
+                  --index-url "https://mirrors.nju.edu.cn/pytorch/whl/cu124" nonexistent-pkg-xyz
+                """,
+                "test",
+                str(engine),
+                uv_bin,
+                str(venv_dir / "bin" / "python"),
+            ],
+            check=False,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(tmp_path),
+                "UV_DEFAULT_INDEX": "https://outer.example/simple",
+                "UV_INDEX": "https://outer-extra.example/simple",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert "https://mirrors.nju.edu.cn/pytorch/whl/cu124/nonexistent-pkg-xyz/" in res.stderr
+        assert "tsinghua.edu.cn" not in res.stderr
+        assert "outer.example" not in res.stderr
+        assert "outer-extra.example" not in res.stderr

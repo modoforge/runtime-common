@@ -1,0 +1,22 @@
+# Python bytecode and tool caches
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.egg-info/
+
+# Local environments and build outputs
+.venv/
+build/
+dist/
+
+# Repository metadata, development files, and editor/OS artifacts
+.git/
+.github/
+tests/
+**/.DS_Store
+**/*.swp
+**/*.swo
+**/*~
+*.log

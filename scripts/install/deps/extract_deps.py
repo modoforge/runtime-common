@@ -106,6 +106,7 @@ def write_deterministic(path: Path, lines: list[str]) -> None:
 
 def write_deps_dir(output_dir: Path, metadata: dict[str, list[str]]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.chmod(0o755)
     write_deterministic(output_dir / "requirements.txt", metadata["requirements"])
     write_deterministic(output_dir / "constraints.txt", metadata["constraints"])
     write_deterministic(output_dir / "apt-runtime.txt", metadata["apt_runtime"])

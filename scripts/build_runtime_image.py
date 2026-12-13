@@ -14,7 +14,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from runtime_config import NAME, host_platform, read_config, select_profile
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from runtime_config import NAME, host_platform, read_config, select_profile  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "install/deps"))
 from extract_deps import extract_metadata, write_deps_dir  # noqa: E402
@@ -23,15 +26,22 @@ from extract_deps import extract_metadata, write_deps_dir  # noqa: E402
 def sync_directory_deterministic(source: Path, destination: Path) -> None:
     """Mirror a directory deterministically (sorted, no __pycache__, normalized mtime)."""
     destination.mkdir(parents=True, exist_ok=True)
+    destination.chmod(0o755)
     expected: set[Path] = set()
     if source.is_dir():
         for src_file in sorted(source.rglob("*")):
-            if "__pycache__" in src_file.parts or src_file.suffix in (".pyc", ".pyo"):
+            if (
+                "__pycache__" in src_file.parts
+                or src_file.name == ".DS_Store"
+                or src_file.name.endswith("~")
+                or src_file.suffix in (".pyc", ".pyo", ".swp", ".swo")
+            ):
                 continue
             rel = src_file.relative_to(source)
             dst = destination / rel
             if src_file.is_dir():
                 dst.mkdir(parents=True, exist_ok=True)
+                dst.chmod(0o755)
                 expected.add(dst)
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)

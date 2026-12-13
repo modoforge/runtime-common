@@ -27,6 +27,7 @@ from .cli_helpers import (
 from .device import (
     DEFAULT_SUPPORTED_DEVICES,
     available_device_families,
+    check_torch_cuda,
     device_family,
     resolve_device,
     resolve_runtime_device,
@@ -196,6 +197,7 @@ __all__ = [
     "DEFAULT_SUPPORTED_DEVICES",
     "device_family",
     "torch_devices",
+    "check_torch_cuda",
     "available_device_families",
     "resolve_device",
     "resolve_runtime_device",

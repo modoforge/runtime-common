@@ -3,7 +3,7 @@ description: Validate the consumer checkout against one snapshot of the base ima
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         repository: modoforge/runtime-base-images
         ref: main
@@ -18,4 +18,4 @@ runs:
     - shell: bash
       run: |
         git -C .runtime-base-images log -1 --format='runtime-base-images %H'
-        python runtime-common/scripts/runtime_config.py check . --base-images-dir .runtime-base-images
+        python -B runtime-common/scripts/runtime_config.py check . --base-images-dir .runtime-base-images

@@ -943,3 +943,35 @@ def test_media_tool_discovery_rejects_unowned_executables(monkeypatch):
     assert find_media_tool("ffprobe") == "/tools/ffprobe"
     with pytest.raises(ValueError, match="unsupported media tool"):
         find_media_tool("convert")
+
+
+def test_check_torch_cuda_distinguishes_live_gpu_cuda_wheel_and_cpu_wheel():
+    import types
+    from modoforge_runtime_common.device import check_torch_cuda
+
+    live_gpu = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: True),
+        version=types.SimpleNamespace(cuda="12.8"),
+    )
+    assert check_torch_cuda(live_gpu) == (True, None)
+    assert check_torch_cuda(live_gpu, environment_only=True) == (True, None)
+
+    cuda_wheel_no_gpu = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        version=types.SimpleNamespace(cuda="12.8"),
+    )
+    assert check_torch_cuda(cuda_wheel_no_gpu) == (False, "CUDA is not available")
+    assert check_torch_cuda(cuda_wheel_no_gpu, environment_only=True) == (
+        True,
+        "CUDA 12.8 build; no GPU detected",
+    )
+
+    cpu_wheel = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        version=types.SimpleNamespace(cuda=None),
+    )
+    assert check_torch_cuda(cpu_wheel) == (False, "CUDA-enabled PyTorch is required")
+    assert check_torch_cuda(cpu_wheel, environment_only=True) == (
+        False,
+        "CUDA-enabled PyTorch is required",
+    )

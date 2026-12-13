@@ -355,7 +355,7 @@ installer_create_environment() {
 
 installer_run_venv_pip() {
   local command="${1:-}"
-  local isolate_extra_indexes="${2:-0}"
+  local isolate_indexes="${2:-0}"
   local wheelhouse="${MODOFORGE_WHEELHOUSE:-}"
   local argument
   shift 2
@@ -365,178 +365,85 @@ installer_run_venv_pip() {
     constraint_args=(--constraint "${INSTALLER_CONSTRAINTS_FILE}")
   fi
 
+  local -a wheelhouse_args=()
+  if [[ -n "${wheelhouse}" && ( "${command}" == "install" || "${command}" == "download" ) ]]; then
+    wheelhouse_args=(--find-links "${wheelhouse}")
+  fi
+
   if [[ -n "${UV_BIN:-}" ]]; then
     local -a uv_environment=()
-    local -a uv_arguments=()
-    if [[ -n "${wheelhouse}" && ( "${command}" == "install" || "${command}" == "download" ) ]]; then
-      uv_arguments+=(--find-links "${wheelhouse}")
+    local has_explicit_index=0
+    for argument in "$@"; do
+      case "${argument}" in
+        --index-url|--index-url=*|--default-index|--default-index=*|--no-index)
+          has_explicit_index=1
+          break
+          ;;
+      esac
+    done
+    if [[ "${isolate_indexes}" == "1" ]]; then
+      uv_environment+=(-u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_INDEX)
+    elif [[ "${has_explicit_index}" == "1" ]]; then
+      uv_environment+=(-u UV_DEFAULT_INDEX -u UV_INDEX_URL)
     fi
-    if [[ -n "${PIP_INDEX_URL:-}" && -z "${UV_DEFAULT_INDEX:-}" && -z "${UV_INDEX_URL:-}" ]]; then
-      uv_environment+=("UV_DEFAULT_INDEX=${PIP_INDEX_URL}")
+    if [[ "${isolate_indexes}" != "1" && "${has_explicit_index}" == "0" ]]; then
+      if [[ -n "${PIP_INDEX_URL:-}" && -z "${UV_DEFAULT_INDEX:-}" && -z "${UV_INDEX_URL:-}" ]]; then
+        uv_environment+=("UV_DEFAULT_INDEX=${PIP_INDEX_URL}")
+      fi
     fi
-    if [[ "${isolate_extra_indexes}" == "1" ]]; then
-      uv_environment+=("PIP_EXTRA_INDEX_URL=" "UV_EXTRA_INDEX_URL=")
-    elif [[ -n "${PIP_EXTRA_INDEX_URL:-}" && -z "${UV_EXTRA_INDEX_URL:-}" ]]; then
+    if [[ "${isolate_indexes}" != "1" && -n "${PIP_EXTRA_INDEX_URL:-}" && -z "${UV_EXTRA_INDEX_URL:-}" ]]; then
       uv_environment+=("UV_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL}")
     fi
     env ${uv_environment[@]+"${uv_environment[@]}"} "${UV_BIN}" pip "${command}" --python "${VENV_PY}" \
-      ${uv_arguments[@]+"${uv_arguments[@]}"} ${constraint_args[@]+"${constraint_args[@]}"} "$@"
+      ${wheelhouse_args[@]+"${wheelhouse_args[@]}"} ${constraint_args[@]+"${constraint_args[@]}"} "$@"
   else
-    local -a pip_arguments=()
-    if [[ -n "${wheelhouse}" && ( "${command}" == "install" || "${command}" == "download" ) ]]; then
-      pip_arguments+=(--find-links "${wheelhouse}")
-    fi
-    while (( $# > 0 )); do
-      argument="$1"
-      case "${argument}" in
-        --refresh-package) shift 2 ;;
-        --refresh-package=*) shift ;;
-        *) pip_arguments+=("${argument}"); shift ;;
-      esac
-    done
-    if [[ "${isolate_extra_indexes}" == "1" ]]; then
-      env PIP_EXTRA_INDEX_URL= "${VENV_PY}" -m pip "${command}" ${constraint_args[@]+"${constraint_args[@]}"} ${pip_arguments[@]+"${pip_arguments[@]}"}
+    if [[ "${isolate_indexes}" == "1" ]]; then
+      env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL "${VENV_PY}" -m pip "${command}" \
+        ${constraint_args[@]+"${constraint_args[@]}"} ${wheelhouse_args[@]+"${wheelhouse_args[@]}"} "$@"
     else
-      "${VENV_PY}" -m pip "${command}" ${constraint_args[@]+"${constraint_args[@]}"} ${pip_arguments[@]+"${pip_arguments[@]}"}
+      "${VENV_PY}" -m pip "${command}" \
+        ${constraint_args[@]+"${constraint_args[@]}"} ${wheelhouse_args[@]+"${wheelhouse_args[@]}"} "$@"
     fi
   fi
 }
 
-installer_complete_pytorch_dependencies() {
-  local command="$1"
-  local caller_disabled_dependencies="$2"
-  local pytorch_install="$3"
-  local argument
-  local skip_value=0
-  local -a dependency_arguments=()
-  shift 3
-  [[ "${command}" == "install" && "${caller_disabled_dependencies}" == "0" && "${pytorch_install}" == "1" ]] || return 0
-  while (( $# > 0 )); do
-    argument="$1"
-    if [[ "${skip_value}" == "1" ]]; then
-      skip_value=0
-      shift
-      continue
-    fi
-    case "${argument}" in
-      --index-url|--extra-index-url|--find-links|--refresh-package) skip_value=1 ;;
-      --index-url=*|--extra-index-url=*|--find-links=*|--refresh-package=*|--no-index|--no-deps) ;;
-      *) dependency_arguments+=("${argument}") ;;
-    esac
-    shift
-  done
-  echo "info: resolving PyTorch runtime dependencies from the general package indexes" >&2
-  installer_run_venv_pip "${command}" 0 ${dependency_arguments[@]+"${dependency_arguments[@]}"}
-}
-
-installer_local_pip() {
-  local command="${1:-}"
-  local argument
-  local expect_index_url=0
-  local explicit_extra_index=0
-  local no_deps=0
-  local isolate_extra_indexes=0
-  local pytorch_index_base="${MODOFORGE_PYTORCH_INDEX_BASE:-}"
-  local pytorch_index_url=""
-  local pytorch_find_links_base="${MODOFORGE_PYTORCH_FIND_LINKS_BASE:-}"
-  local pytorch_fallback_index_url=""
-  local pytorch_repository=""
-  local replace_index_url=0
-  local -a fallback_arguments=()
-  local -a original_arguments=()
-  local -a mirror_arguments=()
+installer_install_pytorch_from_repository() {
+  local repository="$1"
   shift
-  original_arguments=("$@")
+  local index_base="${MODOFORGE_PYTORCH_INDEX_BASE:-${INSTALLER_DEFAULT_PYTORCH_INDEX_BASE}}"
+  local find_links_base="${MODOFORGE_PYTORCH_FIND_LINKS_BASE:-}"
+  local index_url="${index_base}/${repository}"
+  local fallback_index_url="${INSTALLER_DEFAULT_PYTORCH_INDEX_BASE}/${repository}"
 
-  for argument in ${original_arguments[@]+"${original_arguments[@]}"}; do
-    if [[ "${expect_index_url}" == "1" ]]; then
-      if [[ -n "${pytorch_index_base}" && "${argument}" == "${pytorch_index_base}/"* ]]; then
-        isolate_extra_indexes=1
-        pytorch_index_url="${argument}"
-      fi
-      expect_index_url=0
-      continue
+  if [[ -n "${find_links_base}" ]]; then
+    local mirror_url="${find_links_base}/${repository}/"
+    echo "info: trying PyTorch wheels from ${mirror_url}" >&2
+    if installer_run_venv_pip install 1 --no-index --no-deps --find-links "${mirror_url}" "$@" \
+      && installer_run_venv_pip install 0 "$@"; then
+      return 0
     fi
-    case "${argument}" in
-      --index-url) expect_index_url=1 ;;
-      --index-url=*)
-        if [[ -n "${pytorch_index_base}" && "${argument#--index-url=}" == "${pytorch_index_base}/"* ]]; then
-          isolate_extra_indexes=1
-          pytorch_index_url="${argument#--index-url=}"
-        fi
-        ;;
-      --extra-index-url|--extra-index-url=*) explicit_extra_index=1 ;;
-      --no-deps) no_deps=1 ;;
-    esac
-  done
-  if [[ "${explicit_extra_index}" == "1" ]]; then
-    isolate_extra_indexes=0
-    pytorch_index_url=""
-  fi
-  if [[ "${isolate_extra_indexes}" == "1" && "${no_deps}" == "0" ]]; then
-    original_arguments=(--no-deps ${original_arguments[@]+"${original_arguments[@]}"})
-  fi
-  if [[ -n "${pytorch_index_url}" ]]; then
-    pytorch_repository="${pytorch_index_url#${pytorch_index_base}/}"
-  fi
-  if [[ -n "${pytorch_index_url}" && -n "${pytorch_find_links_base}" ]]; then
-    mirror_arguments=(--no-index --find-links "${pytorch_find_links_base}/${pytorch_repository}/")
-    expect_index_url=0
-    for argument in "${original_arguments[@]}"; do
-      if [[ "${expect_index_url}" == "1" ]]; then
-        expect_index_url=0
-        continue
-      fi
-      case "${argument}" in
-        --index-url) expect_index_url=1 ;;
-        --index-url=*) ;;
-        *) mirror_arguments+=("${argument}") ;;
-      esac
-    done
-    echo "info: trying PyTorch wheels from ${pytorch_find_links_base}/${pytorch_repository}/" >&2
-    if installer_run_venv_pip "${command}" 1 "${mirror_arguments[@]}"; then
-      installer_complete_pytorch_dependencies \
-        "${command}" "${no_deps}" "${isolate_extra_indexes}" "${original_arguments[@]}"
-      return $?
-    fi
-    echo "info: PyTorch wheel mirror did not satisfy the request; falling back to ${pytorch_index_url}" >&2
+    echo "info: PyTorch wheel mirror did not satisfy the request; falling back to ${index_url}" >&2
   fi
 
-  if installer_run_venv_pip "${command}" "${isolate_extra_indexes}" ${original_arguments[@]+"${original_arguments[@]}"}; then
-    installer_complete_pytorch_dependencies \
-      "${command}" "${no_deps}" "${isolate_extra_indexes}" ${original_arguments[@]+"${original_arguments[@]}"}
-    return $?
+  if installer_run_venv_pip install 1 --index-url "${index_url}" "$@"; then
+    return 0
   fi
-  if [[ -z "${pytorch_index_url}" || "${INSTALLER_DEFAULT_PYTORCH_INDEX_BASE}" == "${pytorch_index_base}" ]]; then
+
+  if [[ "${index_base}" == "${INSTALLER_DEFAULT_PYTORCH_INDEX_BASE}" ]]; then
     return 1
   fi
 
-  pytorch_fallback_index_url="${INSTALLER_DEFAULT_PYTORCH_INDEX_BASE}/${pytorch_repository}"
-  for argument in "${original_arguments[@]}"; do
-    if [[ "${replace_index_url}" == "1" ]]; then
-      fallback_arguments+=("${pytorch_fallback_index_url}")
-      replace_index_url=0
-      continue
-    fi
-    case "${argument}" in
-      --index-url) fallback_arguments+=("${argument}"); replace_index_url=1 ;;
-      --index-url=*) fallback_arguments+=("--index-url=${pytorch_fallback_index_url}") ;;
-      *) fallback_arguments+=("${argument}") ;;
-    esac
-  done
-  echo "info: PyTorch index did not satisfy the request; falling back to ${pytorch_fallback_index_url}" >&2
-  installer_run_venv_pip "${command}" 1 "${fallback_arguments[@]}" || return $?
-  installer_complete_pytorch_dependencies \
-    "${command}" "${no_deps}" "${isolate_extra_indexes}" "${original_arguments[@]}"
+  echo "info: PyTorch index did not satisfy the request; falling back to ${fallback_index_url}" >&2
+  installer_run_venv_pip install 1 --index-url "${fallback_index_url}" "$@"
 }
 
 installer_install_default_pytorch() {
   [[ "${RUNTIME_SKIP_DEFAULT_PYTORCH:-0}" != "1" ]] || return 0
   (( ${#RUNTIME_PYTORCH[@]} > 0 )) || return 0
   if installer_profile_uses_cuda "${PROFILE}"; then
-    installer_pip install --index-url "${MODOFORGE_PYTORCH_INDEX_BASE}/${CUDA_TAG}" "${RUNTIME_PYTORCH[@]}"
+    installer_install_pytorch_from_repository "${CUDA_TAG}" "${RUNTIME_PYTORCH[@]}"
   elif [[ "${PROFILE}" == "cpu" && "$(uname -s)" == "Linux" ]]; then
-    installer_pip install --index-url "${MODOFORGE_PYTORCH_INDEX_BASE}/cpu" "${RUNTIME_PYTORCH[@]}"
+    installer_install_pytorch_from_repository "cpu" "${RUNTIME_PYTORCH[@]}"
   else
     installer_pip install "${RUNTIME_PYTORCH[@]}"
   fi
@@ -661,9 +568,11 @@ installer_main() {
     export INSTALLER_CONSTRAINTS_FILE
 
     installer_pip install --upgrade pip wheel || return $?
+    installer_ensure_build_backend || return $?
     installer_install_default_pytorch || return $?
 
     local source_phase="${RUNTIME_PREPARE_SOURCES_PHASE:-before-dependencies}"
+    installer_validate_prepare_sources_phase "${source_phase}" || return $?
     if [[ "${source_phase}" == "before-dependencies" ]] && installer_has_function runtime_prepare_sources; then
       runtime_prepare_sources || return $?
     fi
@@ -689,7 +598,11 @@ installer_main() {
     installer_find_uv
     mkdir -p "${INSTALL_DIR}" "${BIN_DIR}" "${DOMAIN_MODELS_DIR}"
     installer_apply_network_mirrors || return $?
-    installer_pip install --no-deps "${RUNTIME_COMMON_DIR}" "${RUNTIME_DIR}" || return $?
+    local -a app_install_args=(--force-reinstall --no-deps)
+    if installer_has_build_backend; then
+      app_install_args+=(--no-build-isolation)
+    fi
+    installer_pip install "${app_install_args[@]}" "${RUNTIME_COMMON_DIR}" "${RUNTIME_DIR}" || return $?
     if [[ "${RUNTIME_RUN_PIP_CHECK:-1}" != "0" ]]; then
       installer_pip check || return $?
     fi

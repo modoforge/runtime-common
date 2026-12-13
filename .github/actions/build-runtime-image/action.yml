@@ -23,16 +23,26 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v5
+    - name: Ensure runner disk space
+      shell: bash
+      run: |
+        df -h /
+        avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+        if (( avail_gb < 50 )); then
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+        fi
+    - uses: actions/setup-python@v6
       with:
         python-version: '3.12'
     - uses: ./runtime-common/.github/actions/check-runtime-images
     - uses: docker/setup-docker-action@v5
-      if: inputs.publish == 'true'
       with:
         daemon-config: '{"features":{"containerd-snapshotter":true}}'
-    - uses: docker/setup-qemu-action@v3
-    - uses: docker/setup-buildx-action@v3
+    - uses: docker/setup-qemu-action@v4
+    - uses: docker/setup-buildx-action@v4
+      with:
+        driver: docker
     - id: build
       shell: bash
       env:
@@ -51,5 +61,6 @@ runs:
         else
           args+=(--tag local/runtime-smoke)
         fi
-        python runtime-common/scripts/build_runtime_image.py "${args[@]}"
+        python -B runtime-common/scripts/build_runtime_image.py "${args[@]}"
+        df -h /
         echo "image-info=$info" >> "$GITHUB_OUTPUT"

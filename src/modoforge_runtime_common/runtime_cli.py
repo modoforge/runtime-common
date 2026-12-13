@@ -92,7 +92,7 @@ class RuntimeCLI:
         def add_arguments(parser: argparse.ArgumentParser) -> None:
             parser.add_argument(
                 "--environment-only", action="store_true",
-                help="check installed runtime dependencies without requiring downloaded models",
+                help="check installed runtime environment without requiring downloaded models or live GPU hardware",
             )
 
         def run(args: argparse.Namespace) -> int:

@@ -13,7 +13,7 @@ readonly INSTALLER_CHINA_PYPI_EXTRA_INDEX_URL="https://mirrors.aliyun.com/pypi/s
 readonly INSTALLER_CHINA_PYTORCH_INDEX_BASE="https://mirrors.nju.edu.cn/pytorch/whl"
 readonly INSTALLER_CHINA_PYTORCH_FIND_LINKS_BASE="https://mirrors.aliyun.com/pytorch-wheels"
 readonly INSTALLER_CHINA_GITHUB_MIRROR="https://gh-proxy.com/"
-readonly INSTALLER_CHINA_HF_ENDPOINT="https://hf-mirror.com"
+readonly INSTALLER_BUILD_BACKEND_SPEC="uv_build>=0.10,<0.12"
 
 IMAGE_APT_UPDATED="${IMAGE_APT_UPDATED:-0}"
 IMAGE_BUILD_PACKAGES_ADDED=()
@@ -81,6 +81,17 @@ installer_validate_environment_name() {
   esac
 }
 
+installer_validate_prepare_sources_phase() {
+  local phase="$1"
+  case "${phase}" in
+    before-dependencies|after-dependencies) return 0 ;;
+    *)
+      installer_error "invalid RUNTIME_PREPARE_SOURCES_PHASE: ${phase} (expected before-dependencies or after-dependencies)"
+      return "${INSTALLER_SOFTWARE_ERROR}"
+      ;;
+  esac
+}
+
 installer_env_flag_enabled() {
   local name="$1"
   local value
@@ -113,24 +124,17 @@ installer_apply_github_mirror() {
 }
 
 installer_apply_network_mirrors() {
-  local china_mirrors="${MODOFORGE_USE_CHINA_MIRRORS:-0}"
-  case "${china_mirrors}" in
-    1|true|TRUE|yes|YES)
-      : "${PIP_INDEX_URL:=${INSTALLER_CHINA_PYPI_INDEX_URL}}"
-      : "${PIP_EXTRA_INDEX_URL:=${INSTALLER_CHINA_PYPI_EXTRA_INDEX_URL}}"
-      : "${MODOFORGE_PYTORCH_INDEX_BASE:=${INSTALLER_CHINA_PYTORCH_INDEX_BASE}}"
-      : "${MODOFORGE_PYTORCH_FIND_LINKS_BASE:=${INSTALLER_CHINA_PYTORCH_FIND_LINKS_BASE}}"
-      : "${MODOFORGE_GITHUB_MIRROR:=${INSTALLER_CHINA_GITHUB_MIRROR}}"
-      if [[ -z "${MODOFORGE_HF_ENDPOINT:-}" && -z "${HF_ENDPOINT:-}" ]]; then
-        MODOFORGE_HF_ENDPOINT="${INSTALLER_CHINA_HF_ENDPOINT}"
-      fi
-      ;;
-    ''|0|false|FALSE|no|NO) ;;
-    *)
-      installer_error "MODOFORGE_USE_CHINA_MIRRORS must be a boolean value; got ${china_mirrors}"
-      return "${INSTALLER_USAGE_ERROR}"
-      ;;
-  esac
+  local flag_code=0
+  if installer_env_flag_enabled MODOFORGE_USE_CHINA_MIRRORS; then
+    : "${PIP_INDEX_URL:=${INSTALLER_CHINA_PYPI_INDEX_URL}}"
+    : "${PIP_EXTRA_INDEX_URL:=${INSTALLER_CHINA_PYPI_EXTRA_INDEX_URL}}"
+    : "${MODOFORGE_PYTORCH_INDEX_BASE:=${INSTALLER_CHINA_PYTORCH_INDEX_BASE}}"
+    : "${MODOFORGE_PYTORCH_FIND_LINKS_BASE:=${INSTALLER_CHINA_PYTORCH_FIND_LINKS_BASE}}"
+    : "${MODOFORGE_GITHUB_MIRROR:=${INSTALLER_CHINA_GITHUB_MIRROR}}"
+  else
+    flag_code=$?
+    [[ "${flag_code}" == "1" ]] || return "${flag_code}"
+  fi
 
   if [[ -n "${MODOFORGE_PYPI_INDEX_URL:-}" ]]; then
     PIP_INDEX_URL="${MODOFORGE_PYPI_INDEX_URL}"
@@ -142,29 +146,26 @@ installer_apply_network_mirrors() {
   MODOFORGE_PYTORCH_INDEX_BASE="${MODOFORGE_PYTORCH_INDEX_BASE%/}"
   MODOFORGE_PYTORCH_FIND_LINKS_BASE="${MODOFORGE_PYTORCH_FIND_LINKS_BASE:-}"
   MODOFORGE_PYTORCH_FIND_LINKS_BASE="${MODOFORGE_PYTORCH_FIND_LINKS_BASE%/}"
-  if [[ -n "${MODOFORGE_HF_ENDPOINT:-}" && -z "${HF_ENDPOINT:-}" ]]; then
-    HF_ENDPOINT="${MODOFORGE_HF_ENDPOINT}"
-  elif [[ -n "${HF_ENDPOINT:-}" && -z "${MODOFORGE_HF_ENDPOINT:-}" ]]; then
-    MODOFORGE_HF_ENDPOINT="${HF_ENDPOINT}"
-  fi
   [[ -z "${PIP_INDEX_URL:-}" ]] || export PIP_INDEX_URL
   [[ -z "${PIP_EXTRA_INDEX_URL:-}" ]] || export PIP_EXTRA_INDEX_URL
-  export MODOFORGE_PYTORCH_INDEX_BASE MODOFORGE_PYTORCH_FIND_LINKS_BASE
-  export MODOFORGE_GITHUB_MIRROR MODOFORGE_HF_ENDPOINT HF_ENDPOINT
+  export MODOFORGE_PYTORCH_INDEX_BASE MODOFORGE_PYTORCH_FIND_LINKS_BASE MODOFORGE_GITHUB_MIRROR
 }
 
 installer_apt_update() {
   installer_is_image_mode || return 0
   if [[ "${IMAGE_APT_UPDATED}" == "0" ]]; then
-    local file
+    local file mirror_code=0
     IMAGE_APT_BACKUP="$(mktemp -d)" || return $?
-    if [[ "${MODOFORGE_USE_CHINA_MIRRORS:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
+    if installer_env_flag_enabled MODOFORGE_USE_CHINA_MIRRORS; then
       for file in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do
         [[ -f "${file}" ]] || continue
         sed 's|http://deb.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g; s|http://security.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g' "${file}" > "${IMAGE_APT_BACKUP}/filtered" || return $?
         mv "${file}" "${IMAGE_APT_BACKUP}/" || return $?
         mv "${IMAGE_APT_BACKUP}/filtered" "${file}" || return $?
       done
+    else
+      mirror_code=$?
+      [[ "${mirror_code}" == "1" ]] || return "${mirror_code}"
     fi
     if [[ -f /etc/apt/apt.conf.d/docker-clean ]]; then
       mv /etc/apt/apt.conf.d/docker-clean "${IMAGE_APT_BACKUP}/" || return $?
@@ -223,21 +224,91 @@ installer_apt_cleanup() {
   return "${exit_code}"
 }
 
-installer_checkout_image_revision() {
-  local repository="$1" target="$2" revision="$3" shallow="$4"
+installer_git_checkout_ref() {
+  local target="$1" revision="$2"
+  local resolved
+  if resolved="$(git -C "${target}" rev-parse --verify --quiet "refs/tags/${revision}^{commit}" 2>/dev/null)" \
+    || resolved="$(git -C "${target}" rev-parse --verify --quiet "refs/remotes/origin/${revision}^{commit}" 2>/dev/null)" \
+    || resolved="$(git -C "${target}" rev-parse --verify --quiet "${revision}^{commit}" 2>/dev/null)"; then
+    git -C "${target}" checkout --detach "${resolved}"
+  else
+    installer_error "revision not found in ${target}: ${revision}"
+    return 1
+  fi
+}
+
+installer_git_checkout_fresh() {
+  local repository="$1" target="$2" revision="$3" shallow="$4" clone_filter="$5"
+  local -a clone_args=()
+  [[ -z "${clone_filter}" ]] || clone_args+=(--filter="${clone_filter}")
+
+  if [[ -z "${revision}" ]]; then
+    [[ "${shallow}" != "true" ]] || clone_args+=(--depth 1)
+    git clone ${clone_args[@]+"${clone_args[@]}"} "${repository}" "${target}"
+    return $?
+  fi
+
   if [[ "${shallow}" == "true" ]]; then
-    git init -q "${target}" || return $?
-    git -C "${target}" remote add origin "${repository}" || return $?
-    if git -C "${target}" fetch --depth 1 origin "${revision}"; then
-      git -C "${target}" checkout --detach FETCH_HEAD
-      return $?
+    if git init -q "${target}" \
+      && git -C "${target}" remote add origin "${repository}" \
+      && git -C "${target}" fetch --depth 1 origin "${revision}"; then
+      if git -C "${target}" checkout --detach FETCH_HEAD; then
+        return 0
+      fi
+      rm -rf "${target}"
+      return 1
     fi
     # Some mirrors reject direct fetches of unadvertised commits.
     echo "Shallow fetch failed for ${revision}, retrying with git clone" >&2
     rm -rf "${target}" || return $?
   fi
-  git clone --filter=blob:none --no-checkout "${repository}" "${target}" || return $?
-  git -C "${target}" checkout --detach "${revision}"
+
+  git clone ${clone_args[@]+"${clone_args[@]}"} --no-checkout "${repository}" "${target}" || return $?
+  if ! installer_git_checkout_ref "${target}" "${revision}"; then
+    rm -rf "${target}"
+    return 1
+  fi
+}
+
+installer_git_update_existing() {
+  local target="$1" revision="$2" shallow="$3"
+  [[ -n "${revision}" ]] || return 0
+
+  if [[ "${revision}" =~ ^[0-9a-fA-F]{40}$ ]] \
+    && git -C "${target}" cat-file -e "${revision}^{commit}" 2>/dev/null; then
+    git -C "${target}" checkout --detach "${revision}"
+    return $?
+  fi
+
+  local is_shallow
+  is_shallow="$(git -C "${target}" rev-parse --is-shallow-repository 2>/dev/null || echo false)"
+  local -a fetch_args=()
+  if [[ "${shallow}" == "true" && "${is_shallow}" == "true" ]]; then
+    fetch_args+=(--depth 1)
+  fi
+
+  if git -C "${target}" fetch ${fetch_args[@]+"${fetch_args[@]}"} origin "${revision}"; then
+    git -C "${target}" checkout --detach FETCH_HEAD
+    return $?
+  fi
+
+  echo "Direct fetch failed for ${revision}, retrying with git fetch origin" >&2
+  if [[ "${is_shallow}" == "true" ]]; then
+    git -C "${target}" fetch --unshallow origin || return $?
+  else
+    git -C "${target}" fetch origin || return $?
+  fi
+  installer_git_checkout_ref "${target}" "${revision}"
+}
+
+installer_git_update_submodules() {
+  local target="$1" shallow="$2"
+  if [[ "${shallow}" == "true" ]]; then
+    git -C "${target}" submodule update --init --recursive --depth 1 || \
+      git -C "${target}" submodule update --init --recursive
+  else
+    git -C "${target}" submodule update --init --recursive
+  fi
 }
 
 installer_checkout_source() {
@@ -253,52 +324,40 @@ installer_checkout_source() {
       installer_apt_build git || return $?
     fi
     rm -rf "${target}" || return $?
-    mkdir -p "$(dirname "${target}")" || return $?
-    if [[ -n "${revision}" ]]; then
-      installer_checkout_image_revision "${repository}" "${target}" "${revision}" "${shallow}" || return $?
-    else
-      git clone --filter=blob:none --depth 1 "${repository}" "${target}" || return $?
-    fi
-    if [[ "${recursive}" == "true" ]]; then
-      git -C "${target}" submodule update --init --recursive --depth 1 || \
-        git -C "${target}" submodule update --init --recursive || return $?
-    fi
-    find "${target}" -name .git -prune -exec rm -rf {} + || return $?
-    return 0
-  fi
-
-  if [[ -d "${target}/.git" ]]; then
-    echo "source already present: ${target}"
-  elif [[ -e "${target}" ]]; then
-    installer_error "source target exists but is not a git checkout: ${target}"
-    return "${INSTALLER_USAGE_ERROR}"
+    clone_filter="${clone_filter:-blob:none}"
   else
+    if [[ ( -e "${target}" || -L "${target}" ) && ! -d "${target}/.git" ]]; then
+      installer_error "source target exists but is not a git checkout: ${target}"
+      return "${INSTALLER_USAGE_ERROR}"
+    fi
     command -v git >/dev/null 2>&1 || {
       installer_error "git is required to checkout ${repository}"
       return "${INSTALLER_USAGE_ERROR}"
     }
-    mkdir -p "$(dirname "${target}")"
-    if [[ "${recursive}" == "true" && -n "${clone_filter}" ]]; then
-      git clone --filter="${clone_filter}" --recursive "${repository}" "${target}" || return $?
-    elif [[ "${recursive}" == "true" ]]; then
-      git clone --recursive "${repository}" "${target}" || return $?
-    elif [[ -n "${clone_filter}" ]]; then
-      git clone --filter="${clone_filter}" "${repository}" "${target}" || return $?
-    else
-      git clone "${repository}" "${target}" || return $?
-    fi
   fi
 
-  if [[ -n "${revision}" ]]; then
-    if [[ "${shallow}" == "true" ]]; then
-      git -C "${target}" fetch --depth 1 origin "${revision}" || return $?
-    else
-      git -C "${target}" fetch origin "${revision}" || return $?
+  if [[ -d "${target}/.git" ]]; then
+    echo "source already present: ${target}"
+    installer_git_update_existing "${target}" "${revision}" "${shallow}" || return $?
+  else
+    mkdir -p "$(dirname "${target}")" || return $?
+    local fresh_shallow="${shallow}"
+    if installer_is_image_mode && [[ -z "${revision}" ]]; then
+      fresh_shallow="true"
     fi
-    git -C "${target}" checkout --detach "${revision}" || return $?
+    installer_git_checkout_fresh "${repository}" "${target}" "${revision}" "${fresh_shallow}" "${clone_filter}" || return $?
   fi
+
   if [[ "${recursive}" == "true" ]]; then
-    git -C "${target}" submodule update --init --recursive || return $?
+    local sub_shallow="${shallow}"
+    if installer_is_image_mode; then
+      sub_shallow="true"
+    fi
+    installer_git_update_submodules "${target}" "${sub_shallow}" || return $?
+  fi
+
+  if installer_is_image_mode; then
+    find "${target}" -name .git -prune -exec rm -rf {} + || return $?
   fi
 }
 
@@ -381,6 +440,16 @@ installer_pip() {
     fi
     "${INSTALLER_PYTHON:?}" -m pip "${subcommand}" ${extra_args[@]+"${extra_args[@]}"} "$@"
   else
-    installer_local_pip "${subcommand}" "$@"
+    installer_run_venv_pip "${subcommand}" 0 "$@"
+  fi
+}
+
+installer_has_build_backend() {
+  installer_python -c 'import uv_build' >/dev/null 2>&1
+}
+
+installer_ensure_build_backend() {
+  if ! installer_has_build_backend; then
+    installer_pip install "${INSTALLER_BUILD_BACKEND_SPEC}"
   fi
 }

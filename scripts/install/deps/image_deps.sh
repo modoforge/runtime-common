@@ -50,14 +50,7 @@ if [[ "${MODOFORGE_BASE_CUDA_TAG:-cpu}" != "${RUNTIME_CUDA_TAG}" ]]; then
 fi
 export MODOFORGE_BASE_CUDA_TAG="${RUNTIME_CUDA_TAG}"
 
-[[ -z "${VIRTUAL_ENV:-}" && -z "${CONDA_PREFIX:-}" && \
-   -z "${UV_PROJECT_ENVIRONMENT:-}" && -z "${PYTHONHOME:-}" && \
-   -z "${PYTHONPATH:-}" ]] || {
-  installer_error "image install must use the base image system Python, not a virtual environment"
-  exit "${INSTALLER_USAGE_ERROR}"
-}
-
-"${IMAGE_PYTHON}" "${SCRIPT_DIR}/base_guard.py" check-python \
+"${IMAGE_PYTHON}" -E "${SCRIPT_DIR}/base_guard.py" check-python \
   --min "${RUNTIME_PYTHON_MIN}" \
   --max-exclusive "${RUNTIME_PYTHON_MAX_EXCLUSIVE:-}" \
   --require-base-prefix
@@ -104,17 +97,16 @@ if [[ -s "${DEPS_INPUT}/requirements.txt" ]] && grep -q 'git+' "${DEPS_INPUT}/re
   installer_apt_build git
 fi
 
-# Pre-install uv_build in deps stage so Stage 2 (common + app) installs offline
-# with --no-deps --no-build-isolation in under one second.
-if ! "${IMAGE_PYTHON}" -c 'import uv_build' >/dev/null 2>&1; then
-  installer_pip install "uv_build>=0.10,<0.12"
-fi
+# Pre-install the shared build backend in deps stage so Stage 2 (common + app)
+# installs offline with --no-deps --no-build-isolation in under one second.
+installer_ensure_build_backend
 
 if [[ -f "${RUNTIME_DEPS_HOOK_DIR}/deps.sh" ]]; then
   source "${RUNTIME_DEPS_HOOK_DIR}/deps.sh"
 fi
 
 source_phase="${RUNTIME_PREPARE_SOURCES_PHASE:-before-dependencies}"
+installer_validate_prepare_sources_phase "${source_phase}"
 if [[ "${source_phase}" == "before-dependencies" ]] && installer_has_function runtime_prepare_sources; then
   runtime_prepare_sources
 fi

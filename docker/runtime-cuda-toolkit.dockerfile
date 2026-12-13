@@ -41,7 +41,7 @@ RUN --mount=from=cuda-toolkit,source=${CUDA_TOOLKIT_SOURCE},target=/usr/local/cu
     --mount=type=bind,from=deps_input,target=/tmp/deps-input,ro \
     --mount=type=bind,from=runtime_common,source=scripts/install/deps,target=/tmp/common-deps,ro \
     --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,id=pip-${TARGETARCH},target=/root/.cache/pip,sharing=locked \
     env -u PIP_NO_CACHE_DIR PIP_CACHE_DIR=/root/.cache/pip \
     bash /tmp/common-deps/image_deps.sh /tmp/deps-input
 
